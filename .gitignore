@@ -6,3 +6,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 respaldos/
+.env.*
+!.env.example
+!.env.qa.example
