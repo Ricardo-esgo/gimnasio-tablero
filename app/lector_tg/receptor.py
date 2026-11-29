@@ -220,8 +220,27 @@ class Receptor:
         lineas.append("Las fotos de estos mensajes se conservan hasta que se registren.")
         return "\n".join(lineas)
 
+    def conectar(self, parar=lambda: False):
+        """getMe con reintentos: si no hay red o el token falla, no se cae; avisa con claridad y sigue intentando."""
+        espera = 1
+        while True:
+            try:
+                return self.api.quien_soy()
+            except ErrorTelegram as e:
+                log("ERROR: Telegram rechazó el token (401). Revisa TG_TOKEN." if e.codigo == 401 else f"ERROR de Telegram al conectar: {e}")
+                self.dormir(e.reintentar_en or min(espera * 5, 60))
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                motivo = getattr(e, "reason", e)
+                pista = (" Parece un problema de DNS del contenedor: agrega «dns: [1.1.1.1, 8.8.8.8]» al servicio lector-telegram del compose."
+                         if "name resolution" in str(motivo).lower() or "gaierror" in repr(motivo).lower() else "")
+                log(f"AVISO: no se puede llegar a Telegram ({motivo}); reintento en {espera} s.{pista}")
+                self.dormir(espera)
+            espera = min(espera * 2, 60)
+            if parar():
+                return {}
+
     def correr(self, parar=lambda: False):
-        yo = self.api.quien_soy()
+        yo = self.conectar(parar)
         permitidos = ", ".join(f"{c['alias']} ({i})" for i, c in self.chats.items()) or "ninguno"
         log(f"Conectado como @{yo.get('username')}. Chats permitidos: {permitidos}")
         log(f"Retención: fotos {self.pol.fotos_dias:g} día(s), mensajes {self.pol.mensajes_dias:g} días, tope de fotos {self.pol.tope_fotos_mb} MB; "

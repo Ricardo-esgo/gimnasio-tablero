@@ -39,6 +39,7 @@ services:
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
     command: ["python", "-m", "lector_tg"]
+    dns: ["1.1.1.1", "8.8.8.8"]   # si el DNS del NAS (p. ej. Tailscale) no llega a los contenedores
     environment:
       DB_DIR: /datos
       TG_TOKEN: ${TG_TOKEN:-}                          # token del bot DE ESTE ambiente; solo vive en .env

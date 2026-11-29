@@ -364,6 +364,20 @@ class Politicas(Base):
         self.assertTrue(self.rec.al.lectura_activa())
         self.assertFalse(self.rec.al.lectura_activa(self.ahora(1)), "sin latidos por más de 10 minutos = lectura caída")
 
+    def test_sin_red_al_arrancar_no_se_cae_y_reintenta(self):
+        import urllib.error, socket
+        llamadas = []
+        def quien_soy():
+            llamadas.append(1)
+            if len(llamadas) < 3:
+                raise urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+            return {"username": "bot"}
+        self.rec.api.quien_soy = quien_soy
+        esperas = []
+        self.rec.dormir = esperas.append
+        self.assertEqual(self.rec.conectar()["username"], "bot")
+        self.assertEqual((len(llamadas), esperas), (3, [1, 2]))
+
     def test_variables_de_entorno(self):
         p = RE.desde_entorno({"TG_TOKEN": "1:A", "DB_DIR": tempfile.mkdtemp(), "TG_CHATS": self.cadena}).pol
         self.assertEqual((p.fotos_dias, p.mensajes_dias, p.tope_fotos_mb, p.alerta_horas, p.alias_alertas), (1.0, 30.0, 1024, 24.0, "operaciones"))
