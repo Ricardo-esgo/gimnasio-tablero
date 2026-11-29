@@ -84,6 +84,27 @@ Cierre: `fecha, turno, personal, mem_efectivo, mem_electronico, mer_efectivo, me
 Para probar sin escribir código: importa `pruebas_api/KPIs_API_v2.postman_collection.json` en Postman (variables `base_url`, `token_escritura`, `token_lectura`),
 o corre `python3 pruebas_api/simular_dia.py http://IP-DEL-NAS:8080 TU_TOKEN`.
 
+## Receptor de Telegram (lector_tg) y ambiente de pruebas (QA)
+
+Servicio aparte, **dentro de la misma imagen**, que guarda lo que se escribe en los grupos de Telegram y puede escribir en ellos. Todavía **no interpreta** nada ni carga datos al tablero: eso viene después (lectura con Claude). Hoy:
+
+- Sondea a Telegram (`getUpdates`) y guarda, solo de los chats permitidos, cada mensaje: texto, foto (o imagen enviada como archivo), autor, hora (UTC y de México), a qué mensaje responde, a qué álbum pertenece y si fue editado (la versión anterior queda en `ediciones`).
+- Lo de cualquier otro chat **se descarta**; solo se anota en el registro el id y el nombre del chat para que puedas configurarlo.
+- No pierde mensajes si se reinicia y no los duplica. Una foto que no baja se reintenta; las de más de 20 MB se marcan.
+- Guarda en `DB_KPIS/telegram/` (`mensajes.db` y `fotos/`). Los mensajes **ya procesados** se borran a los 30 días (`TG_CONSERVAR_DIAS`); los pendientes nunca.
+- Escribe con `enviar`: responde a un mensaje, menciona a la persona y respeta unos 20 mensajes por minuto por grupo.
+- Turnos (`turnos.py`): un reporte de cierre que llega de 21:30 a 23:30 es **V**; cualquier otro horario es **M**. Un aviso de pago cae en el turno en servicio (M 6:00–15:00, V 15:00–23:00).
+
+Variables: `TG_TOKEN` (token del bot de ese ambiente), `TG_CHATS` (`-100111=cierres:cierre,gasto,pago;-100222=operaciones:gasto`), `TG_CONSERVAR_DIAS`, `TG_API_URL` (solo para pruebas), `DB_DIR`, `TZ`.
+
+**Ambiente de pruebas (QA)**: `docker-compose.qa.yml` levanta un tablero de pruebas (puerto 8081, carpeta propia) y el receptor con el bot de pruebas (`mrkb_read_bot`). Pasos:
+1. Crea la carpeta de QA en el NAS (distinta de `DB_KPIS`), `chown -R 1007:1007` y copia ahí un `Data_Base.xlsx` para que el tablero de pruebas tenga usuarios.
+2. Copia `.env.qa.example` como `.env.qa` y llénalo (el token del bot de pruebas **solo va ahí**).
+3. Primera vez con `TG_CHATS_QA` vacío: `docker compose -f docker-compose.qa.yml --env-file .env.qa up -d`, escribe algo en los grupos de prueba y mira `docker logs lector-telegram-qa`: aparece «Chat NO configurado: id=-100…». Con esos ids llena `TG_CHATS_QA` y vuelve a levantar.
+4. Para ver lo guardado: `docker exec lector-telegram-qa python -m lector_tg --ver 20` (los últimos 20 mensajes, con su autor, hora, si responde a otro, álbum, si fue editado y si la foto bajó).
+
+Un mismo token no puede leerse desde dos lugares a la vez (Telegram responde «conflicto 409» y el receptor lo avisa en el registro): por eso producción y QA usan bots distintos. Pruebas: `cd app && python3 -m unittest test_tg` (contra un Telegram simulado).
+
 ## Respaldos y Excel
 
 - Al arrancar y cada `RESPALDO_HORAS` (24) horas se guardan en `respaldos/` (dentro de tu carpeta de datos) una copia consistente `kpis-FECHA.db`

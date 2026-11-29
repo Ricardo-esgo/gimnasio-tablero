@@ -1,0 +1,45 @@
+# AMBIENTE DE PRUEBAS (QA). Va aparte del de producción: su propio tablero, su propia base, otro puerto y el bot de pruebas.
+# Uso:  docker compose -f docker-compose.qa.yml --env-file .env.qa up -d
+services:
+  tablero-qa:
+    image: ${IMAGEN:?Define IMAGEN en .env.qa}
+    pull_policy: always
+    container_name: tablero-qa
+    restart: unless-stopped
+    user: "${PUID:-1007}:${PGID:-1007}"
+    ports:
+      - "${PUERTO_QA:-8081}:8080"
+    environment:
+      DB_DIR: /datos
+      EXCEL_INICIAL: /datos/${EXCEL_ARCHIVO:-Data_Base.xlsx}
+      SESSION_SECRET: ${SESSION_SECRET_QA:-}
+      SESSION_HORAS: ${SESSION_HORAS:-12}
+      COOKIE_SECURE: "false"
+      API_TOKEN_ESCRITURA: ${API_TOKEN_ESCRITURA_QA:-}
+      API_TOKEN_LECTURA: ${API_TOKEN_LECTURA_QA:-}
+      RESPALDO_HORAS: ${RESPALDO_HORAS:-24}
+      TZ: ${TZ:-America/Mexico_City}
+    volumes:
+      - ${DATOS_QA_RUTA_HOST:?Define DATOS_QA_RUTA_HOST en .env.qa (carpeta SOLO de pruebas, distinta de DB_KPIS)}:/datos
+
+  lector-telegram-qa:
+    image: ${IMAGEN:?Define IMAGEN en .env.qa}
+    pull_policy: always
+    container_name: lector-telegram-qa
+    restart: unless-stopped
+    user: "${PUID:-1007}:${PGID:-1007}"
+    command: ["python", "-m", "lector_tg"]
+    environment:
+      DB_DIR: /datos                                  # guarda en /datos/telegram (mensajes.db y fotos)
+      TG_TOKEN: ${TG_TOKEN_QA:?Define TG_TOKEN_QA en .env.qa (token de mrkb_read_bot)}
+      TG_CHATS: ${TG_CHATS_QA:-}                      # id=alias:tipos;id=alias:tipos (vacío = solo descubrir los chats)
+      TG_CONSERVAR_DIAS: ${TG_CONSERVAR_DIAS:-30}
+      TZ: ${TZ:-America/Mexico_City}
+    volumes:
+      - ${DATOS_QA_RUTA_HOST}:/datos
+    healthcheck:
+      test: ["CMD", "python", "-m", "lector_tg", "--salud"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
