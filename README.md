@@ -116,6 +116,17 @@ Fotos en otro disco: en `.env` pon `TG_FOTOS_RUTA_HOST=/ruta/del/hdd/telegram_fo
 
 Un mismo token no puede leerse desde dos lugares a la vez (Telegram responde «conflicto 409» y el receptor lo avisa en el registro): por eso producción y QA usan bots distintos. Pruebas: `cd app && python3 -m unittest test_tg` (contra un Telegram simulado).
 
+## Lectura con Claude (lector_ia) — simulación
+
+Claude **solo transcribe** cada foto (cada línea de la libreta, cada cifra de la pantalla); el código fijo hace las cuentas: `conciliar.py` (membresías, mercancías, electrónico, efectivo, excedente, semáforo), `lector_tg/fechas.py` (fecha del cierre y repetidos) y `proceso.py` (une todo y arma el registro `ingresos` para la API, con `id_origen` estable).
+
+```
+python -m lector_ia --simular CARPETA --leer guardadas|claude [--limite N] [--desde AAAA-MM-DD] [--mes AAAA-MM] [--contra Data_Base.xlsx] [--salida resultado.json]
+```
+
+No registra nada. `CARPETA` es la que contiene `telegram/mensajes.db` (DB_DIR o la que deja `importar_whatsapp`). Las lecturas se guardan en `CARPETA/lector_ia/lecturas` y se reutilizan (`--leer guardadas`); `--leer claude` usa Claude Code (`claude -p`) con `CLAUDE_CODE_OAUTH_TOKEN`. `--contra` compara cada cierre propuesto con lo capturado a mano en la hoja `Detalle Ingresos`.
+La imagen actual no trae Claude Code: para leer fotos de verdad hace falta una imagen con Node y `claude` (pendiente).
+
 ## Respaldos y Excel
 
 - Al arrancar y cada `RESPALDO_HORAS` (24) horas se guardan en `respaldos/` (dentro de tu carpeta de datos) una copia consistente `kpis-FECHA.db`
@@ -207,7 +218,9 @@ app/
   lector_excel.py solo lo usa importar.py
   generar_hash.py ayuda para crear un SHA-256 de contraseña (ya no hace falta para uso normal)
   web/            el tablero (HTML, CSS, JS y d3) y admin.js (Revisión, Usuarios, Metas)
-  test_v2.py      pruebas
+  lector_tg/      receptor de Telegram, reportes, turnos, fechas e importador de WhatsApp
+  lector_ia/      lectura con Claude: contrato, ejecutor, conciliación y simulación
+  test_v2.py      pruebas del tablero (test_tg.py: Telegram; test_ia.py: lectura)
 ```
 
 ## Cambiar el ícono de la pestaña

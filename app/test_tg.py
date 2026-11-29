@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -360,6 +361,17 @@ class Politicas(Base):
         self.rec.chats = {CIERRES: self.rec.chats[CIERRES]}            # sin chat «operaciones» configurado
         self.rec.al.guardar_estado("ultimo_aviso_pendientes", "2000-01-01T00:00:00Z")
         self.assertEqual(self.rec.avisar_pendientes(), 0)
+
+    def test_ver_distingue_foto_purgada_de_foto_sin_descargar(self):
+        import subprocess
+        self.llegan((1, "viejo", 30, b"A"), (2, "reciente", 1, b"B"))
+        self.rec.mantenimiento()                                     # la de 30 h se purga
+        self.rec.al.con.execute("UPDATE mensajes SET foto=NULL, foto_error=NULL WHERE message_id=2")   # una que nunca se bajó
+        self.rec.al.con.commit()
+        r = subprocess.run([sys.executable, "-m", "lector_tg", "--ver", "5"], capture_output=True, text=True,
+                           env={**os.environ, "DB_DIR": self.raiz}, cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertIn("[photo purgada]", r.stdout)
+        self.assertIn("[photo SIN DESCARGAR]", r.stdout)
 
     def test_lectura_viva_caduca_si_no_da_latidos(self):
         self.assertFalse(self.rec.al.lectura_activa())

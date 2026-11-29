@@ -11,11 +11,12 @@ def ver(n):
     if not os.path.exists(ruta):
         sys.exit("Todavía no hay mensajes guardados.")
     con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
-    filas = con.execute("SELECT grupo, enviado_local, usuario, message_id, responde_a, media_group_id, editado, procesado, adjunto, foto, texto "
+    filas = con.execute("SELECT grupo, enviado_local, usuario, message_id, responde_a, media_group_id, editado, procesado, adjunto, foto, texto, foto_error "
                         "FROM mensajes ORDER BY enviado_utc DESC, message_id DESC LIMIT ?", (n,)).fetchall()
-    for g, hora, usr, mid, resp, album, ed, proc, adj, foto, texto in reversed(filas):
+    for g, hora, usr, mid, resp, album, ed, proc, adj, foto, texto, error in reversed(filas):
+        estado_foto = "" if foto or not adj else (" purgada" if error == "purgada" else " SIN DESCARGAR")
         extra = " ".join(filter(None, [f"responde a {resp}" if resp else "", f"álbum {album}" if album else "", "(editado)" if ed else "",
-                                       f"[{adj}{'' if foto or not adj else ' SIN DESCARGAR'}]" if adj else "", "" if proc else "pendiente"]))
+                                       f"[{adj}{estado_foto}]" if adj else "", "" if proc else "pendiente"]))
         print(f"{hora} {g:<12} #{mid} {usr}: {texto!r} {extra}")
     print(f"-- {len(filas)} mensajes")
 
