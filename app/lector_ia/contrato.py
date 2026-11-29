@@ -95,7 +95,22 @@ def _fecha(valor, campo, errores):
     return None
 
 
+def _renglones(valor, i, errores):
+    """Lista de montos de los renglones de la pantalla (dato de apoyo). Si Claude entrega otra cosa (un número, texto), se ignora."""
+    if not isinstance(valor, list):
+        return []
+    return [x for x in (_num(r, f"sistemas[{i}].renglones", errores) for r in valor) if x is not None]
+
+
 def validar(crudo, nombres_fotos):
+    """Normaliza lo que entregó Claude. Nunca se cae por un formato raro: lo devuelve como error para que se reintente."""
+    try:
+        return _validar(crudo, nombres_fotos)
+    except (TypeError, AttributeError, KeyError, ValueError) as e:
+        return None, [f"formato inesperado en la respuesta ({type(e).__name__}: {e}); respeta exactamente la forma del JSON pedido"]
+
+
+def _validar(crudo, nombres_fotos):
     """Normaliza lo que entregó Claude. -> (lectura, errores). Con errores no vacíos la lectura no es confiable y se reintenta."""
     errores = []
     if not isinstance(crudo, dict):
@@ -141,7 +156,7 @@ def validar(crudo, nombres_fotos):
         sistemas.append({"foto": s.get("foto"), "fecha": _fecha(s.get("fecha"), f"sistemas[{i}].fecha", errores),
                          **{k: _num(s.get(k), f"sistemas[{i}].{k}", errores) for k in ("no_ventas", "total", "pago_transfer", "pago_efectivo",
                                                                                           "pago_tarjetas", "morralla", "fondo_caja")},
-                         "renglones": [x for x in (_num(r, f"sistemas[{i}].renglones", errores) for r in s.get("renglones") or []) if x is not None]})
+                         "renglones": _renglones(s.get("renglones"), i, errores)})
         if sistemas[-1]["total"] is None:
             errores.append(f"sistemas[{i}].total: falta")
     comprobantes = []

@@ -85,6 +85,8 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         return {**base, "tipo": "sin_lectura", "avisos": [str(e)]}
     except ErrorLectura as e:
         return {**base, "tipo": "error", "avisos": [str(e)]}
+    except Exception as e:           # un reporte con problemas no debe detener a los demás
+        return {**base, "tipo": "error", "avisos": [f"{type(e).__name__}: {e}"]}
     base["avisos"] += avisos
     if lectura is None:
         return {**base, "tipo": "otro"}

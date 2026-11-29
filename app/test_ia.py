@@ -118,6 +118,18 @@ class Contrato(unittest.TestCase):
         self.assertTrue(any("sin clasificar" in e for e in err))
         self.assertTrue(CO.validar([], [])[1])
 
+    def test_formato_raro_no_tumba_la_validacion(self):
+        c = crudo_ok()
+        c["sistemas"][0]["renglones"] = 6                       # caso real: un número en lugar de la lista
+        lec, err = CO.validar(c, ["a.jpg", "b.jpg", "c.jpg"])
+        self.assertEqual(err, [])
+        self.assertEqual(lec["sistemas"][0]["renglones"], [])
+        c = crudo_ok()
+        c["libretas"] = [5]                                      # basura total: error, no excepción
+        lec, err = CO.validar(c, ["a.jpg", "b.jpg", "c.jpg"])
+        self.assertIsNone(lec)
+        self.assertTrue(err)
+
     def test_dudas_se_acotan(self):
         c = crudo_ok()
         c["dudas"] = ["x" * 500] + [f"duda {i}" for i in range(10)]
