@@ -247,6 +247,130 @@ class Recepcion(Base):
         self.assertFalse(os.path.exists(ruta))
 
 
+class Espacio(Base):
+    def test_fotos_en_otro_disco_y_compatibilidad_con_rutas_guardadas(self):
+        otro = tempfile.mkdtemp()
+        try:
+            self.rec.al.con.close()
+            self.rec = RE.Receptor(TelegramAPI(TOKEN, self.sim.url), AL.Almacen(self.dir, fotos=otro), RE.leer_chats(self.cadena),
+                                   TU.zona("America/Mexico_City"), dormir=self.dormido.append)
+            self.sim.mensaje(CIERRES, 81, "cierre", fotos=[self.sim.foto("disco2ab", b"DATOS")])
+            self.rec.ciclo()
+            f = self.filas()[0]
+            self.assertTrue(f["foto"].startswith("fotos/") or f["foto"].startswith("fotos" + os.sep), "la base conserva la ruta lógica")
+            real = self.rec.al.ruta_foto(f["foto"])
+            self.assertTrue(real.startswith(otro), real)
+            with open(real, "rb") as fh:
+                self.assertEqual(fh.read(), b"DATOS")
+            self.assertFalse(os.listdir(os.path.join(self.dir, "fotos")), "nada se guardó en la carpeta por omisión")
+        finally:
+            shutil.rmtree(otro, ignore_errors=True)
+
+    def test_tope_de_espacio_borra_primero_lo_procesado_y_mas_viejo_y_no_vuelve_a_bajarlo(self):
+        for i, antiguedad in enumerate((3, 2, 1)):
+            self.sim.mensaje(CIERRES, 90 + i, "x", fotos=[self.sim.foto(f"tope{i}abcd", b"A" * 1000)],
+                             cuando=datetime.datetime(2026, 11, 28 - antiguedad, 22, 0, tzinfo=TU.zona("America/Mexico_City")))
+        self.sim.mensaje(CIERRES, 99, "pendiente", fotos=[self.sim.foto("pendi1234", b"B" * 1000)])
+        self.rec.ciclo()
+        self.assertEqual(self.rec.al.tamano_fotos(), 4000)
+        self.rec.al.marcar_procesados([m for m in self.filas() if m["message_id"] < 99])
+        borradas, tam = self.rec.al.purgar_por_tamano(2500)
+        self.assertEqual((borradas, tam), (2, 2000))
+        f = {m["message_id"]: m for m in self.filas()}
+        self.assertEqual((f[90]["foto"], f[90]["foto_error"], f[91]["foto"]), (None, "purgada", None))
+        self.assertIsNotNone(f[92]["foto"]); self.assertIsNotNone(f[99]["foto"])
+        self.rec.ciclo()
+        self.assertEqual(self.rec.al.tamano_fotos(), 2000, "las purgadas no se vuelven a descargar")
+        # lo pendiente nunca se borra, aunque se pase del tope
+        self.rec.al.marcar_procesados([f[92]])
+        self.assertEqual(self.rec.al.purgar_por_tamano(10), (1, 1000))
+        self.assertIsNotNone({m["message_id"]: m for m in self.filas()}[99]["foto"])
+
+
+class Politicas(Base):
+    """Una foto procesada dura 1 día; lo que no se registra se conserva y se avisa en operaciones pasadas 24 h."""
+
+    def ahora(self, horas=0):
+        return AL.ahora_utc() + datetime.timedelta(hours=horas)
+
+    def llegan(self, *mensajes):
+        """mensajes = (id, texto, horas_de_antiguedad, foto_bytes|None)"""
+        for mid, texto, horas, foto in mensajes:
+            cuando = datetime.datetime.now(TU.zona("America/Mexico_City")) - datetime.timedelta(hours=horas)
+            self.sim.mensaje(CIERRES, mid, texto, cuando=cuando, fotos=[self.sim.foto(f"p{mid:07d}", foto)] if foto else None)
+        self.rec.ciclo()
+
+    def foto_de(self, mid):
+        return next(f for f in self.filas() if f["message_id"] == mid)["foto"]
+
+    def test_por_omision_foto_procesada_dura_un_dia_y_el_texto_se_queda(self):
+        self.assertEqual((self.rec.pol.fotos_dias, self.rec.pol.alerta_horas, self.rec.pol.mensajes_dias), (1.0, 24.0, 30.0))
+        self.llegan((1, "viejo procesado", 30, b"A"), (2, "reciente procesado", 5, b"B"), (3, "viejo pendiente", 30, b"C"))
+        self.rec.al.latido_lectura()                                 # la lectura está viva
+        self.rec.al.marcar_procesados([m for m in self.filas() if m["message_id"] in (1, 2)])
+        self.rec.mantenimiento()
+        f = {m["message_id"]: m for m in self.filas()}
+        self.assertEqual((f[1]["foto"], f[1]["foto_error"]), (None, "purgada"))
+        self.assertEqual(f[1]["texto"], "viejo procesado", "el mensaje se queda aunque la foto se borre")
+        self.assertIsNotNone(f[2]["foto"], "la de menos de un día se conserva")
+        self.assertIsNotNone(f[3]["foto"], "la pendiente se conserva hasta que se registre")
+
+    def test_sin_lectura_activa_nada_espera_y_se_aplica_la_edad_a_todo(self):
+        self.llegan((1, "viejo", 30, b"A"), (2, "reciente", 2, b"B"))
+        self.rec.mantenimiento()                                     # nadie ha dicho que la lectura esté viva
+        f = {m["message_id"]: m for m in self.filas()}
+        self.assertIsNone(f[1]["foto"]); self.assertIsNotNone(f[2]["foto"])
+        self.assertEqual(self.sim.enviados, [], "sin lectura no se avisa de pendientes (todo estaría pendiente)")
+
+    def test_aviso_en_operaciones_con_el_detalle_una_sola_vez_y_repite_cada_dia(self):
+        self.llegan((1, "cierre V muy borroso, total ilegible", 30, b"A"), (2, "reciente", 2, b"B"))
+        self.rec.al.latido_lectura()
+        self.rec.al.marcar_error(CIERRES, 1, "La API respondió 503 al guardar el cierre")
+        self.assertEqual(self.rec.avisar_pendientes(), 1)
+        e = self.sim.enviados
+        self.assertEqual((len(e), e[0]["chat_id"]), (1, OPERACIONES), "un solo mensaje, en el grupo de operaciones")
+        texto = e[0]["text"]
+        for esperado in ("más de 24 h", "cierres", "Jeremy", "foto #1", "cierre V muy borroso", "La API respondió 503", "se conservan hasta que se registren"):
+            self.assertIn(esperado, texto)
+        self.assertNotIn("#2", texto, "el de hace 2 horas todavía no cuenta")
+        self.assertEqual(self.rec.avisar_pendientes(), 0, "no se repite en la siguiente revisión")
+        self.assertEqual(len(self.sim.enviados), 1)
+        self.assertEqual(self.rec.avisar_pendientes(self.ahora(25)), 2, "a las 24 h vuelve a avisar mientras siga pendiente (ya venció también el #2)")
+        self.assertEqual(len(self.sim.enviados), 2)
+        self.rec.al.marcar_procesados(self.filas())
+        self.assertEqual(self.rec.avisar_pendientes(self.ahora(60)), 0, "registrado = se acabó el aviso")
+
+    def test_un_mensaje_nuevo_vencido_dispara_aviso_aunque_el_ultimo_sea_reciente(self):
+        self.llegan((1, "uno", 30, b"A"))
+        self.rec.al.latido_lectura()
+        self.rec.avisar_pendientes()
+        self.llegan((2, "dos", 26, b"B"))
+        self.assertEqual(self.rec.avisar_pendientes(), 2)
+        self.assertIn("2 mensaje(s)", self.sim.enviados[-1]["text"])
+
+    def test_aviso_largo_se_resume_y_sin_chat_de_operaciones_no_truena(self):
+        self.llegan(*[(i, f"msg {i}", 30, None) for i in range(1, 15)])
+        self.rec.al.latido_lectura()
+        self.rec.avisar_pendientes()
+        t = self.sim.enviados[0]["text"]
+        self.assertIn("14 mensaje(s)", t); self.assertIn("… y 4 más.", t); self.assertLess(len(t), 4096)
+        self.rec.chats = {CIERRES: self.rec.chats[CIERRES]}            # sin chat «operaciones» configurado
+        self.rec.al.guardar_estado("ultimo_aviso_pendientes", "2000-01-01T00:00:00Z")
+        self.assertEqual(self.rec.avisar_pendientes(), 0)
+
+    def test_lectura_viva_caduca_si_no_da_latidos(self):
+        self.assertFalse(self.rec.al.lectura_activa())
+        self.rec.al.latido_lectura()
+        self.assertTrue(self.rec.al.lectura_activa())
+        self.assertFalse(self.rec.al.lectura_activa(self.ahora(1)), "sin latidos por más de 10 minutos = lectura caída")
+
+    def test_variables_de_entorno(self):
+        p = RE.desde_entorno({"TG_TOKEN": "1:A", "DB_DIR": tempfile.mkdtemp(), "TG_CHATS": self.cadena}).pol
+        self.assertEqual((p.fotos_dias, p.mensajes_dias, p.tope_fotos_mb, p.alerta_horas, p.alias_alertas), (1.0, 30.0, 1024, 24.0, "operaciones"))
+        p = RE.desde_entorno({"TG_TOKEN": "1:A", "DB_DIR": tempfile.mkdtemp(), "TG_CONSERVAR_DIAS": "2", "TG_ALERTA_HORAS": "12"}).pol
+        self.assertEqual((p.fotos_dias, p.alerta_horas), (2.0, 12.0))
+
+
 class Envio(Base):
     def test_mencion_con_acentos_usa_desplazamientos_utf16(self):
         self.rec.enviar(CIERRES, "¿el total de la libreta es $1,450?", responder_a=10, mencionar=(50, "José 😀 Ñandú"))

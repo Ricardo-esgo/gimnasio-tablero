@@ -25,5 +25,4 @@ if len(sys.argv) > 1 and sys.argv[1] == "--salud":
 if len(sys.argv) > 1 and sys.argv[1] == "--ver":
     ver(int(sys.argv[2]) if len(sys.argv) > 2 else 20)
     sys.exit(0)
-r, dias = receptor.desde_entorno()
-r.correr(dias)
+receptor.desde_entorno().correr()

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS mensajes (
     media_group_id TEXT, responde_a INTEGER,
     editado INTEGER NOT NULL DEFAULT 0, editado_utc TEXT,
     procesado INTEGER NOT NULL DEFAULT 0,
+    error_lectura TEXT,                 -- lo anota la lectura (H2) si no pudo registrar este mensaje
+    alertado_utc TEXT,                  -- cuándo se avisó que llevaba demasiado sin registrarse
     recibido_utc TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
@@ -45,14 +47,20 @@ def iso(dt):
 
 
 class Almacen:
-    def __init__(self, carpeta):
+    def __init__(self, carpeta, fotos=None):
+        """`carpeta`: mensajes.db y el latido. `fotos`: dónde se guardan las imágenes (por omisión, carpeta/fotos); puede estar en
+        otro disco, por ejemplo uno de datos de usuario, sin tocar nada más."""
         self.carpeta = carpeta
-        os.makedirs(os.path.join(carpeta, "fotos"), exist_ok=True)
+        self.raiz_fotos = fotos or os.path.join(carpeta, "fotos")
+        os.makedirs(self.raiz_fotos, exist_ok=True)
         self.con = sqlite3.connect(os.path.join(carpeta, "mensajes.db"), isolation_level=None, timeout=30)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=FULL")
         self.con.executescript(ESQUEMA)
+        for col in ("error_lectura", "alertado_utc"):          # bases creadas con una versión anterior
+            if col not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
+                self.con.execute(f"ALTER TABLE mensajes ADD COLUMN {col} TEXT")
 
     # ---- estado (último update_id procesado)
     def ultimo_update(self):
@@ -95,14 +103,105 @@ class Almacen:
 
     def fotos_sin_descargar(self, limite=20):
         return self.con.execute("SELECT * FROM mensajes WHERE file_id IS NOT NULL AND foto IS NULL "
-                                "AND (foto_error IS NULL OR foto_error NOT LIKE 'grande%') ORDER BY enviado_utc LIMIT ?", (limite,)).fetchall()
+                                "AND (foto_error IS NULL OR (foto_error NOT LIKE 'grande%' AND foto_error != 'purgada')) ORDER BY enviado_utc LIMIT ?", (limite,)).fetchall()
 
     def poner_foto(self, chat_id, message_id, ruta, error=None):
         self.con.execute("UPDATE mensajes SET foto=?, foto_error=? WHERE chat_id=? AND message_id=?", (ruta, error, chat_id, message_id))
 
     def ruta_foto(self, ruta_relativa):
+        """En la base la ruta siempre empieza con «fotos/»; aquí se traduce al lugar real (otro disco, si se configuró)."""
+        if ruta_relativa == "fotos" or ruta_relativa.startswith("fotos" + os.sep):
+            return os.path.join(self.raiz_fotos, ruta_relativa[len("fotos"):].lstrip(os.sep))
         return os.path.join(self.carpeta, ruta_relativa)
 
+    def tamano_fotos(self):
+        total = 0
+        for raiz, _, nombres in os.walk(self.raiz_fotos):
+            for n in nombres:
+                try:
+                    total += os.path.getsize(os.path.join(raiz, n))
+                except OSError:
+                    pass
+        return total
+
+    def purgar_por_tamano(self, maximo_bytes, todo=False):
+        """Tope de espacio: si las fotos pasan de `maximo_bytes`, borra primero las más viejas YA procesadas (con `todo`, también las
+        no procesadas). El mensaje y su texto se quedan, marcados «purgada». Devuelve (fotos_borradas, tamano_final)."""
+        tam = self.tamano_fotos()
+        if tam <= maximo_bytes:
+            return 0, tam
+        borradas = 0
+        filtro = "" if todo else "procesado=1 AND "
+        for f in self.con.execute(f"SELECT chat_id, message_id FROM mensajes WHERE {filtro}foto IS NOT NULL ORDER BY enviado_utc").fetchall():
+            tam -= self._borrar_foto(f["chat_id"], f["message_id"])
+            borradas += 1
+            if tam <= maximo_bytes:
+                break
+        return borradas, max(tam, 0)
+
+    def _borrar_foto(self, chat_id, message_id):
+        r = self.con.execute("SELECT foto FROM mensajes WHERE chat_id=? AND message_id=?", (chat_id, message_id)).fetchone()
+        liberado = 0
+        if r and r["foto"]:
+            ruta = self.ruta_foto(r["foto"])
+            try:
+                liberado = os.path.getsize(ruta)
+                os.remove(ruta)
+            except OSError:
+                pass
+        self.con.execute("UPDATE mensajes SET foto=NULL, foto_error='purgada' WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        return liberado
+
+    # ---- la lectura (H2) avisa que está viva; sin ella no hay a quién esperar
+    def latido_lectura(self, ahora=None):
+        self.con.execute("INSERT INTO estado (clave, valor) VALUES ('lectura_viva', ?) ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor",
+                         (iso(ahora or ahora_utc()),))
+
+    def lectura_activa(self, ahora=None, minutos=10):
+        r = self.con.execute("SELECT valor FROM estado WHERE clave='lectura_viva'").fetchone()
+        return bool(r) and r["valor"] >= iso((ahora or ahora_utc()) - datetime.timedelta(minutes=minutos))
+
+    def marcar_error(self, chat_id, message_id, texto):
+        self.con.execute("UPDATE mensajes SET error_lectura=? WHERE chat_id=? AND message_id=?", (texto[:300], chat_id, message_id))
+
+    # ---- retención
+    def purgar_fotos(self, horas, ahora=None, todo=False):
+        """Borra las FOTOS de más de `horas` horas. Solo las de mensajes ya procesados; con `todo` (no hay lectura que las espere),
+        también las demás. Los mensajes (texto y datos) se quedan."""
+        corte = iso((ahora or ahora_utc()) - datetime.timedelta(hours=horas))
+        filtro = "" if todo else "procesado=1 AND "
+        filas = self.con.execute(f"SELECT chat_id, message_id FROM mensajes WHERE {filtro}foto IS NOT NULL AND enviado_utc < ?", (corte,)).fetchall()
+        for f in filas:
+            self._borrar_foto(f["chat_id"], f["message_id"])
+        return len(filas)
+
+    def purgar(self, dias, ahora=None, todo=False):
+        """Borra mensajes (y sus fotos, si quedaran) con más de `dias` días: solo los ya procesados, o todos con `todo`."""
+        corte = iso((ahora or ahora_utc()) - datetime.timedelta(days=dias))
+        filtro = "" if todo else "procesado=1 AND "
+        viejos = self.con.execute(f"SELECT chat_id, message_id FROM mensajes WHERE {filtro}enviado_utc < ?", (corte,)).fetchall()
+        for v in viejos:
+            self._borrar_foto(v["chat_id"], v["message_id"])
+            self.con.execute("DELETE FROM ediciones WHERE chat_id=? AND message_id=?", (v["chat_id"], v["message_id"]))
+            self.con.execute("DELETE FROM mensajes WHERE chat_id=? AND message_id=?", (v["chat_id"], v["message_id"]))
+        return len(viejos)
+
+    # ---- mensajes que llevan demasiado sin registrarse
+    def sin_registrar_vencidos(self, horas, ahora=None):
+        corte = iso((ahora or ahora_utc()) - datetime.timedelta(hours=horas))
+        return [dict(f) for f in self.con.execute("SELECT * FROM mensajes WHERE procesado=0 AND enviado_utc < ? ORDER BY enviado_utc", (corte,))]
+
+    def marcar_alertados(self, mensajes, ahora=None):
+        for m in mensajes:
+            self.con.execute("UPDATE mensajes SET alertado_utc=? WHERE chat_id=? AND message_id=?",
+                             (iso(ahora or ahora_utc()), m["chat_id"], m["message_id"]))
+
+    def estado_valor(self, clave):
+        r = self.con.execute("SELECT valor FROM estado WHERE clave=?", (clave,)).fetchone()
+        return r["valor"] if r else None
+
+    def guardar_estado(self, clave, valor):
+        self.con.execute("INSERT INTO estado (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor", (clave, valor))
     # ---- lo que consume la lectura con Claude
     def sin_procesar(self, quietud_seg=10, ahora=None):
         """Grupos de mensajes listos para leer: cada mensaje suelto, o cada álbum completo (lista de mensajes). Un álbum o un
@@ -126,7 +225,7 @@ class Almacen:
             ultimo = max(max(m["recibido_utc"], m["editado_utc"] or "") for m in miembros)
             if ultimo > corte:
                 continue
-            if any(m["file_id"] and not m["foto"] and not (m["foto_error"] or "").startswith("grande") for m in miembros):
+            if any(m["file_id"] and not m["foto"] and not (m["foto_error"] or "").startswith(("grande", "purgada")) for m in miembros):
                 continue
             grupos.append([dict(m) for m in miembros])
         return grupos
@@ -139,18 +238,3 @@ class Almacen:
     def registrar_envio(self, chat_id, message_id, responde_a, texto):
         self.con.execute("INSERT INTO enviados (chat_id, message_id, responde_a, texto, enviado_utc) VALUES (?,?,?,?,?)",
                          (chat_id, message_id, responde_a, texto, iso(ahora_utc())))
-
-    # ---- retención
-    def purgar(self, dias, ahora=None):
-        """Borra mensajes YA procesados con más de `dias` días (y sus fotos). Lo pendiente nunca se borra."""
-        corte = iso((ahora or ahora_utc()) - datetime.timedelta(days=dias))
-        viejos = self.con.execute("SELECT chat_id, message_id, foto FROM mensajes WHERE procesado=1 AND enviado_utc < ?", (corte,)).fetchall()
-        for v in viejos:
-            if v["foto"]:
-                try:
-                    os.remove(self.ruta_foto(v["foto"]))
-                except OSError:
-                    pass
-            self.con.execute("DELETE FROM ediciones WHERE chat_id=? AND message_id=?", (v["chat_id"], v["message_id"]))
-            self.con.execute("DELETE FROM mensajes WHERE chat_id=? AND message_id=?", (v["chat_id"], v["message_id"]))
-        return len(viejos)

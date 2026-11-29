@@ -29,3 +29,33 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # Receptor de Telegram (opcional). Se enciende con:  docker compose --profile telegram up -d
+  lector-telegram:
+    profiles: ["telegram"]
+    image: ${IMAGEN:?Define IMAGEN en el archivo .env}
+    pull_policy: always
+    container_name: lector-telegram
+    restart: unless-stopped
+    user: "${PUID:-1007}:${PGID:-1007}"
+    command: ["python", "-m", "lector_tg"]
+    environment:
+      DB_DIR: /datos
+      TG_TOKEN: ${TG_TOKEN:-}                          # token del bot DE ESTE ambiente; solo vive en .env
+      TG_CHATS: ${TG_CHATS:-}                          # id=alias:tipos;id=alias:tipos (vacío = solo descubrir chats)
+      TG_CONSERVAR_DIAS: ${TG_CONSERVAR_DIAS:-1}                # días que se guarda una foto YA procesada
+      TG_CONSERVAR_MENSAJES_DIAS: ${TG_CONSERVAR_MENSAJES_DIAS:-30}  # días que se guarda el texto del mensaje
+      TG_ALERTA_HORAS: ${TG_ALERTA_HORAS:-}             # horas sin registrar antes de avisar (vacío = lo mismo que TG_CONSERVAR_DIAS)
+      TG_ALERTAS_ALIAS: ${TG_ALERTAS_ALIAS:-operaciones} # alias del chat donde se publican las alertas
+      TG_FOTOS_MAX_MB: ${TG_FOTOS_MAX_MB:-1024}
+      TG_FOTOS_DIR: ${TG_FOTOS_DIR:-}                  # /fotos si las fotos van a otro disco (ver TG_FOTOS_RUTA_HOST)
+      TZ: ${TZ:-America/Mexico_City}
+    volumes:
+      - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos
+      - ${TG_FOTOS_RUTA_HOST:-/tmp}:/fotos
+    healthcheck:
+      test: ["CMD", "python", "-m", "lector_tg", "--salud"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

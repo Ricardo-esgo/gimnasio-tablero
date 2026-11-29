@@ -29,9 +29,21 @@ def leer_chats(texto):
     return chats
 
 
+class Politica:
+    """Cuánto se guarda y cuándo se avisa. Los valores por omisión son los de producción."""
+
+    def __init__(self, fotos_dias=1.0, mensajes_dias=30.0, tope_fotos_mb=1024, alerta_horas=None, alias_alertas="operaciones"):
+        self.fotos_dias = fotos_dias                        # una foto ya procesada no se conserva más de esto
+        self.mensajes_dias = mensajes_dias                  # el texto y los datos del mensaje (pesan casi nada)
+        self.tope_fotos_mb = tope_fotos_mb
+        self.alerta_horas = alerta_horas if alerta_horas is not None else fotos_dias * 24    # sin registrar más de esto = algo anda mal
+        self.alias_alertas = alias_alertas                  # el chat donde se avisa (alias en TG_CHATS)
+
+
 class Receptor:
-    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=3.1):
+    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=3.1, politica=None):
         self.api, self.al, self.chats, self.zona = api, almacen, chats, zona
+        self.pol = politica or Politica()
         self.dormir, self.reloj, self.espacio = dormir, reloj, espacio_envios
         self._ultimo_envio = {}
 
@@ -149,23 +161,82 @@ class Receptor:
         with open(os.path.join(self.al.carpeta, "vivo"), "w") as f:
             f.write(str(int(time.time())))
 
-    def correr(self, conservar_dias=30, parar=lambda: False):
+    # ---------- limpieza y avisos (cada hora)
+    def mantenimiento(self, ahora=None):
+        """Borra lo que ya no hace falta y avisa si algo lleva demasiado sin registrarse.
+        Si la lectura con Claude no está viva, nadie va a procesar nada: se aplica la edad a todo, no solo a lo procesado."""
+        ahora = ahora or AL.ahora_utc()
+        sin_lectura = not self.al.lectura_activa(ahora)
+        fotos = self.al.purgar_fotos(self.pol.fotos_dias * 24, ahora, todo=sin_lectura)
+        if fotos:
+            log(f"Limpieza: se borraron {fotos} fotos con más de {self.pol.fotos_dias:g} día(s)" + (" (la lectura no está activa)" if sin_lectura else ""))
+        n = self.al.purgar(self.pol.mensajes_dias, ahora, todo=sin_lectura)
+        if n:
+            log(f"Limpieza: se borraron {n} mensajes con más de {self.pol.mensajes_dias:g} días")
+        borradas, tam = self.al.purgar_por_tamano(self.pol.tope_fotos_mb * 1024 * 1024, todo=sin_lectura)
+        if borradas:
+            log(f"Tope de espacio: se borraron {borradas} fotos; las fotos ocupan {tam / 1048576:.0f} MB")
+        elif tam > self.pol.tope_fotos_mb * 1048576:
+            log(f"AVISO: las fotos ocupan {tam / 1048576:.0f} MB (tope {self.pol.tope_fotos_mb} MB) y todas están pendientes de registrar.")
+        if not sin_lectura:
+            self.avisar_pendientes(ahora)
+
+    def _chat_alertas(self):
+        return next((i for i, c in self.chats.items() if c["alias"] == self.pol.alias_alertas), None)
+
+    def avisar_pendientes(self, ahora=None):
+        """Un solo mensaje, en el chat de operaciones, con lo que lleva más de `alerta_horas` sin registrarse como cierre o gasto.
+        Se manda cuando aparece algo nuevo y se repite una vez al día mientras siga pendiente. Devuelve cuántos menciona."""
+        ahora = ahora or AL.ahora_utc()
+        vencidos = self.al.sin_registrar_vencidos(self.pol.alerta_horas, ahora)
+        if not vencidos:
+            return 0
+        ultimo = self.al.estado_valor("ultimo_aviso_pendientes")
+        repetir = ultimo is None or ultimo < AL.iso(ahora - datetime.timedelta(hours=24))
+        if not (repetir or any(not m["alertado_utc"] for m in vencidos)):
+            return 0
+        chat = self._chat_alertas()
+        if chat is None:
+            log(f"AVISO: hay {len(vencidos)} mensajes sin registrar pero no hay un chat «{self.pol.alias_alertas}» en TG_CHATS para avisar.")
+            return 0
+        self.enviar(chat, self.texto_aviso(vencidos))
+        self.al.marcar_alertados(vencidos, ahora)
+        self.al.guardar_estado("ultimo_aviso_pendientes", AL.iso(ahora))
+        return len(vencidos)
+
+    def texto_aviso(self, vencidos, maximo=10):
+        horas = f"{self.pol.alerta_horas:g}"
+        lineas = [f"AVISO: {len(vencidos)} mensaje(s) llevan más de {horas} h sin registrarse como cierre o gasto en el tablero. "
+                  "Algo no está funcionando; hay que revisarlo."]
+        for m in vencidos[:maximo]:
+            texto = " ".join((m["texto"] or "").split())
+            texto = (texto[:60] + "…") if len(texto) > 60 else texto
+            que = {"photo": "foto", "document": "imagen", "voice": "audio"}.get(m["adjunto"], m["adjunto"] or "texto")
+            motivo = m["error_lectura"] or "sin detalle del error: revisa el registro de lector-telegram"
+            lineas.append(f"• {m['enviado_local'][:16]} · {m['grupo']} · {m['usuario'] or '?'} · {que} #{m['message_id']}"
+                          + (f" «{texto}»" if texto else "") + f"\n  Motivo: {motivo}")
+        if len(vencidos) > maximo:
+            lineas.append(f"… y {len(vencidos) - maximo} más.")
+        lineas.append("Las fotos de estos mensajes se conservan hasta que se registren.")
+        return "\n".join(lineas)
+
+    def correr(self, parar=lambda: False):
         yo = self.api.quien_soy()
         permitidos = ", ".join(f"{c['alias']} ({i})" for i, c in self.chats.items()) or "ninguno"
         log(f"Conectado como @{yo.get('username')}. Chats permitidos: {permitidos}")
+        log(f"Retención: fotos {self.pol.fotos_dias:g} día(s), mensajes {self.pol.mensajes_dias:g} días, tope de fotos {self.pol.tope_fotos_mb} MB; "
+            f"aviso si algo lleva más de {self.pol.alerta_horas:g} h sin registrarse (chat «{self.pol.alias_alertas}»).")
         if not self.chats:
             log("AVISO: TG_CHATS está vacío; solo se registran los chats que escriban al bot para que puedas configurarlos.")
-        espera, ultima_purga = 1, 0
+        espera, ultimo_mant = 1, 0
         while not parar():
             try:
                 self.ciclo()
                 self.latido()
                 espera = 1
-                if time.time() - ultima_purga > 6 * 3600:
-                    n = self.al.purgar(conservar_dias)
-                    ultima_purga = time.time()
-                    if n:
-                        log(f"Retención: se borraron {n} mensajes procesados con más de {conservar_dias} días")
+                if time.time() - ultimo_mant > 3600:
+                    ultimo_mant = time.time()
+                    self.mantenimiento()
             except ErrorTelegram as e:
                 if e.codigo == 409:
                     log("ERROR: otro programa está leyendo los mensajes con este mismo token (conflicto 409). Revisa que no haya dos "
@@ -186,8 +257,12 @@ def desde_entorno(entorno=os.environ):
         raise SystemExit("Falta TG_TOKEN (el token del bot de este ambiente).")
     carpeta = os.path.join(entorno.get("DB_DIR", "/datos"), "telegram")
     api = TelegramAPI(token, entorno.get("TG_API_URL", "https://api.telegram.org"))
-    return Receptor(api, AL.Almacen(carpeta), leer_chats(entorno.get("TG_CHATS", "")), TU.zona(entorno.get("TZ", "America/Mexico_City"))), \
-        int(entorno.get("TG_CONSERVAR_DIAS", "30"))
+    almacen = AL.Almacen(carpeta, entorno.get("TG_FOTOS_DIR") or None)
+    pol = Politica(fotos_dias=float(entorno.get("TG_CONSERVAR_DIAS") or 1), mensajes_dias=float(entorno.get("TG_CONSERVAR_MENSAJES_DIAS") or 30),
+                   tope_fotos_mb=int(entorno.get("TG_FOTOS_MAX_MB") or 1024),
+                   alerta_horas=float(entorno["TG_ALERTA_HORAS"]) if entorno.get("TG_ALERTA_HORAS") else None,
+                   alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones")
+    return Receptor(api, almacen, leer_chats(entorno.get("TG_CHATS", "")), TU.zona(entorno.get("TZ", "America/Mexico_City")), politica=pol)
 
 
 def salud(entorno=os.environ, maximo=180):

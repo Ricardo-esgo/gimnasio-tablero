@@ -91,17 +91,23 @@ Servicio aparte, **dentro de la misma imagen**, que guarda lo que se escribe en 
 - Sondea a Telegram (`getUpdates`) y guarda, solo de los chats permitidos, cada mensaje: texto, foto (o imagen enviada como archivo), autor, hora (UTC y de México), a qué mensaje responde, a qué álbum pertenece y si fue editado (la versión anterior queda en `ediciones`).
 - Lo de cualquier otro chat **se descarta**; solo se anota en el registro el id y el nombre del chat para que puedas configurarlo.
 - No pierde mensajes si se reinicia y no los duplica. Una foto que no baja se reintenta; las de más de 20 MB se marcan.
-- Guarda en `DB_KPIS/telegram/` (`mensajes.db` y `fotos/`). Los mensajes **ya procesados** se borran a los 30 días (`TG_CONSERVAR_DIAS`); los pendientes nunca.
+- Guarda en `DB_KPIS/telegram/`: `mensajes.db` (texto y datos, muy liviano) y las fotos. **Las fotos pueden ir a otro disco** con `TG_FOTOS_DIR` (por ejemplo un disco de datos de usuario) sin mover nada más.
+- Limpieza (cada hora): la foto de un mensaje **ya procesado** se borra al día (`TG_CONSERVAR_DIAS`, 1 por omisión; vive entre 1 día y 1 día + 1 h). El texto del mensaje se guarda 30 días (`TG_CONSERVAR_MENSAJES_DIAS`; pesa casi nada) y queda marcada «purgada». Además hay un **tope de espacio** (`TG_FOTOS_MAX_MB`, 1024): si se pasa, se borran primero las procesadas más viejas.
+- **Lo pendiente nunca se borra**, pero no debe tardar: si un cierre o gasto lleva más de 24 h (`TG_ALERTA_HORAS`) sin registrarse, el bot publica **un solo aviso** en el chat «operaciones» (`TG_ALERTAS_ALIAS`) con hora, grupo, autor, tipo, id del mensaje, un extracto del texto y el motivo del error si lo hay (máx. 10; el resto como «y N más»). Se repite cada 24 h mientras siga pendiente y se acaba cuando se registra.
+- Los avisos y la regla «solo lo procesado» **solo funcionan con la lectura con Claude activa** (latido en los últimos 10 min). Sin ella (fase de pruebas de recepción) nada puede estar «procesado», así que se aplica solo la edad a todo y no se manda ningún aviso.
 - Escribe con `enviar`: responde a un mensaje, menciona a la persona y respeta unos 20 mensajes por minuto por grupo.
 - Turnos (`turnos.py`): un reporte de cierre que llega de 21:30 a 23:30 es **V**; cualquier otro horario es **M**. Un aviso de pago cae en el turno en servicio (M 6:00–15:00, V 15:00–23:00).
 
-Variables: `TG_TOKEN` (token del bot de ese ambiente), `TG_CHATS` (`-100111=cierres:cierre,gasto,pago;-100222=operaciones:gasto`), `TG_CONSERVAR_DIAS`, `TG_API_URL` (solo para pruebas), `DB_DIR`, `TZ`.
+Variables: `TG_TOKEN` (token del bot de ese ambiente), `TG_CHATS` (`-100111=cierres:cierre,gasto,pago;-100222=operaciones:gasto`), `TG_CONSERVAR_DIAS`, `TG_CONSERVAR_MENSAJES_DIAS`, `TG_ALERTA_HORAS`, `TG_ALERTAS_ALIAS`, `TG_FOTOS_DIR`, `TG_FOTOS_MAX_MB`, `TG_API_URL` (solo para pruebas), `DB_DIR`, `TZ`.
 
-**Ambiente de pruebas (QA)**: `docker-compose.qa.yml` levanta un tablero de pruebas (puerto 8081, carpeta propia) y el receptor con el bot de pruebas (`mrkb_read_bot`). Pasos:
-1. Crea la carpeta de QA en el NAS (distinta de `DB_KPIS`), `chown -R 1007:1007` y copia ahí un `Data_Base.xlsx` para que el tablero de pruebas tenga usuarios.
-2. Copia `.env.qa.example` como `.env.qa` y llénalo (el token del bot de pruebas **solo va ahí**).
-3. Primera vez con `TG_CHATS_QA` vacío: `docker compose -f docker-compose.qa.yml --env-file .env.qa up -d`, escribe algo en los grupos de prueba y mira `docker logs lector-telegram-qa`: aparece «Chat NO configurado: id=-100…». Con esos ids llena `TG_CHATS_QA` y vuelve a levantar.
-4. Para ver lo guardado: `docker exec lector-telegram-qa python -m lector_tg --ver 20` (los últimos 20 mensajes, con su autor, hora, si responde a otro, álbum, si fue editado y si la foto bajó).
+**Cómo ponerlo a funcionar** (en este NAS de pruebas va en el mismo compose que el tablero y con las mismas rutas; el servicio `lector-telegram` ya viene en el `docker-compose.yml`, con el perfil `telegram`):
+1. En @BotFather: `/setprivacy` → **Disable** para el bot, y agrégalo como administrador a los grupos.
+2. En `.env`: `TG_TOKEN=` (el token del bot de ese ambiente; solo vive ahí) y, la primera vez, `TG_CHATS=` vacío.
+3. `docker compose --profile telegram up -d`. Escribe algo en cada grupo y mira `docker logs lector-telegram`: aparece «Chat NO configurado: id=-100…».
+4. Con esos ids llena `TG_CHATS` (`-100111=cierres:cierre,gasto,pago;-100222=operaciones:gasto`) y vuelve a levantar.
+5. Para ver lo guardado: `docker exec lector-telegram python -m lector_tg --ver 20` (los últimos 20 mensajes, con su autor, hora, si responde a otro, álbum, si fue editado y si la foto bajó).
+
+Fotos en otro disco: en `.env` pon `TG_FOTOS_RUTA_HOST=/ruta/del/hdd/telegram_fotos` y `TG_FOTOS_DIR=/fotos`.
 
 Un mismo token no puede leerse desde dos lugares a la vez (Telegram responde «conflicto 409» y el receptor lo avisa en el registro): por eso producción y QA usan bots distintos. Pruebas: `cd app && python3 -m unittest test_tg` (contra un Telegram simulado).
 
