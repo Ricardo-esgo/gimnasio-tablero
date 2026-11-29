@@ -1,0 +1,94 @@
+"""Reportes de cierre: agrupa los mensajes de un chat de cierres, decide de quién es cada reporte y su turno.
+
+Un REPORTE es una racha de mensajes (fotos, textos, respuestas) donde ninguno llega a más de 5 minutos del anterior (TG_VENTANA_MIN). Una edición pertenece
+al reporte de su mensaje original y no alarga el plazo. Un reporte nuevo empieza cuando pasan más de 5 minutos, o cuando aparece una marca
+de otra persona. La marca es un mensaje (o pie de foto) que empieza con «J » o «R ».
+
+Turno (solo M o V):
+  QA          marca J -> M, marca R -> V; si no hay marca: persona; si no: hora (minutos 40 a 50 de cada hora = V).
+  Producción  la persona que lo manda (TG_TURNOS_PERSONAL, p. ej. Jeremy=M;Rodolfo=V); si no: hora (21:30 a 23:30 = V).
+"""
+import datetime
+import re
+import unicodedata
+
+from . import turnos as TU
+
+VENTANA_SEG = 300          # 5 minutos (el 12/11 un reporte de Rodolfo llegó en dos tandas con 4 minutos de diferencia)
+_MARCA = re.compile(r"\s*([JR])(?:\s|$)", re.I)
+
+
+def marca(texto):
+    """'J' o 'R' si el texto empieza con «J » o «R »; si no, None."""
+    m = _MARCA.match(texto or "")
+    return m.group(1).upper() if m else None
+
+
+def _utc(texto):
+    return datetime.datetime.strptime(texto, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+def _norm(texto):
+    sin = unicodedata.normalize("NFKD", texto or "")
+    return "".join(c for c in sin if not unicodedata.combining(c)).strip().lstrip("@").casefold()
+
+
+def agrupar(mensajes, ventana_seg=VENTANA_SEG):
+    """Mensajes de UN chat (cualquier orden) -> lista de reportes {id, chat_id, mensajes, dueno}, del más viejo al más nuevo."""
+    grupos, actual, ultimo = [], None, None
+    for m in sorted(mensajes, key=lambda m: (m["enviado_utc"], m["message_id"])):
+        t, letra = _utc(m["enviado_utc"]), marca(m["texto"])
+        nuevo = (actual is None or (t - ultimo).total_seconds() > ventana_seg
+                 or bool(letra and actual["dueno"] and letra != actual["dueno"]))
+        if nuevo:
+            actual = {"id": m["message_id"], "chat_id": m["chat_id"], "mensajes": [], "dueno": None}
+            grupos.append(actual)
+        if letra and actual["dueno"] is None:
+            actual["dueno"] = letra          # también vale si la marca llega después de las fotos, dentro del plazo
+        actual["mensajes"].append(m)
+        ultimo = t
+    return grupos
+
+
+def leer_personal(texto):
+    """'Jeremy=M;Rodolfo=V' -> {'jeremy': 'M', 'rodolfo': 'V'}"""
+    personal = {}
+    for parte in filter(None, (p.strip() for p in (texto or "").split(";"))):
+        nombre, _, turno = parte.partition("=")
+        if not nombre.strip() or turno.strip().upper() not in ("M", "V"):
+            raise ValueError(f"TG_TURNOS_PERSONAL: no entiendo «{parte}» (usa Nombre=M;Otro=V)")
+        personal[_norm(nombre)] = turno.strip().upper()
+    return personal
+
+
+class Reglas:
+    def __init__(self, zona, qa=False, personal=None, ventana_seg=VENTANA_SEG):
+        self.zona, self.qa, self.personal, self.ventana_seg = zona, qa, personal or {}, ventana_seg
+
+    def turno_de_persona(self, m):
+        """Turno fijo de quien mandó el mensaje, por nombre, nombre de pila, @usuario o id de Telegram. None si no está en la lista."""
+        nombre = _norm(m["usuario"])
+        for clave in (nombre, nombre.split(" ")[0] if nombre else "", _norm(m["username"]), str(m["usuario_id"] or "")):
+            if clave and clave in self.personal:
+                return self.personal[clave]
+        return None
+
+    def turno(self, grupo):
+        """(turno, origen) con origen = prefijo | persona | hora."""
+        if self.qa and grupo["dueno"]:
+            return ("M" if grupo["dueno"] == "J" else "V"), "prefijo"
+        for m in grupo["mensajes"]:
+            t = self.turno_de_persona(m)
+            if t:
+                return t, "persona"
+        primero = _utc(grupo["mensajes"][0]["enviado_utc"]).astimezone(self.zona)
+        return TU.turno_de_llegada(primero, self.qa), "hora"
+
+    def describir(self, grupo):
+        turno, origen = self.turno(grupo)
+        ms = grupo["mensajes"]
+        local = lambda m: _utc(m["enviado_utc"]).astimezone(self.zona).strftime("%H:%M:%S")
+        dueno = grupo["dueno"] or "?"
+        aviso = "" if grupo["dueno"] or not self.qa else "  (sin J/R: en QA el bot preguntaría de quién es)"
+        return (f"{local(ms[0])}–{local(ms[-1])} reporte #{grupo['id']}: dueño {dueno} → turno {turno} ({origen}) · "
+                f"{len(ms)} mensaje(s): {', '.join('#' + str(m['message_id']) for m in ms)}{aviso}")

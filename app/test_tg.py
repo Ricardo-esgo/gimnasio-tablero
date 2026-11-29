@@ -9,6 +9,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from lector_tg import almacen as AL
+from lector_tg import fechas as FE
+from lector_tg import grupos as GR
+from lector_tg import importar_whatsapp as WA
 from lector_tg import receptor as RE
 from lector_tg import turnos as TU
 from lector_tg.api import ErrorTelegram, TelegramAPI, _utf16
@@ -383,6 +386,335 @@ class Politicas(Base):
         self.assertEqual((p.fotos_dias, p.mensajes_dias, p.tope_fotos_mb, p.alerta_horas, p.alias_alertas), (1.0, 30.0, 1024, 24.0, "operaciones"))
         p = RE.desde_entorno({"TG_TOKEN": "1:A", "DB_DIR": tempfile.mkdtemp(), "TG_CONSERVAR_DIAS": "2", "TG_ALERTA_HORAS": "12"}).pol
         self.assertEqual((p.fotos_dias, p.alerta_horas), (2.0, 12.0))
+
+
+def _m(mid, texto, minuto, segundo=0, usuario="Ric", username=None, uid=1, hora=2, dia=29):
+    """Un mensaje de prueba enviado a las `hora`:`minuto`:`segundo` UTC (en México son 6 horas menos)."""
+    return {"chat_id": CIERRES, "message_id": mid, "texto": texto, "usuario": usuario, "username": username, "usuario_id": uid,
+            "enviado_utc": f"2026-11-{dia:02d}T{hora:02d}:{minuto:02d}:{segundo:02d}Z"}
+
+
+class Reportes(unittest.TestCase):
+    """Regla de los 2 minutos, marcas J/R y turno por persona."""
+
+    def ids(self, grupos):
+        return [[m["message_id"] for m in g["mensajes"]] for g in grupos]
+
+    def test_reportes_por_ventana_de_dos_minutos(self):
+        gs = GR.agrupar([_m(1, "J cierre", 0), _m(2, "", 1, 50), _m(3, "", 3, 40),        # 1:50 y 1:50 entre sí: mismo reporte
+                         _m(4, "", 6, 0),                                                 # 2:20 desde el anterior: otro reporte
+                         _m(5, "R cierre", 9, 0)], ventana_seg=120)
+        self.assertEqual(self.ids(gs), [[1, 2, 3], [4], [5]])
+        self.assertEqual([g["dueno"] for g in gs], ["J", None, "R"])
+
+    def test_por_omision_la_ventana_es_de_cinco_minutos_como_el_caso_de_rodolfo(self):
+        self.assertEqual(GR.VENTANA_SEG, 300)
+        # 12/11: 3 fotos a las 21:57 y 1 foto a las 22:01 (4 minutos después) son un solo reporte
+        gs = GR.agrupar([_m(1, "", 57, hora=3), _m(2, "", 57, 1, hora=3), _m(3, "", 57, 2, hora=3), _m(4, "", 1, 0, hora=4)])
+        self.assertEqual(self.ids(gs), [[1, 2, 3, 4]])
+        gs = GR.agrupar([_m(1, "", 0), _m(2, "", 5, 0), _m(3, "", 10, 1)])
+        self.assertEqual(self.ids(gs), [[1, 2], [3]], "exactamente 5 minutos todavía cuenta; 5:01 ya no")
+
+    def test_la_ventana_se_cambia_con_tg_ventana_min(self):
+        e = {"TZ": "America/Mexico_City"}
+        self.assertEqual(RE.reglas_desde_entorno(e).ventana_seg, 300)
+        self.assertEqual(RE.reglas_desde_entorno({**e, "TG_VENTANA_MIN": "2"}).ventana_seg, 120)
+
+    def test_exactamente_dos_minutos_todavia_es_el_mismo_reporte(self):
+        gs = GR.agrupar([_m(1, "J", 0), _m(2, "", 2, 0), _m(3, "", 4, 1)], ventana_seg=120)
+        self.assertEqual(self.ids(gs), [[1, 2], [3]])
+
+    def test_una_marca_de_otra_persona_abre_reporte_aunque_sea_inmediata_y_la_misma_no(self):
+        gs = GR.agrupar([_m(1, "J cierre M", 0), _m(2, "J otra foto", 0, 20), _m(3, "R cierre V", 0, 40)])
+        self.assertEqual(self.ids(gs), [[1, 2], [3]])
+        self.assertEqual([g["dueno"] for g in gs], ["J", "R"])
+
+    def test_la_marca_puede_llegar_despues_de_las_fotos_si_esta_en_el_plazo(self):
+        gs = GR.agrupar([_m(1, "", 0), _m(2, "", 0, 10), _m(3, "r", 1, 0)])
+        self.assertEqual((self.ids(gs), gs[0]["dueno"]), ([[1, 2, 3]], "R"))
+
+    def test_que_cuenta_como_marca(self):
+        for texto, esperado in (("J ", "J"), ("j hola", "J"), ("R", "R"), ("  r 585 de caja", "R"), ("Jeremy mandó", None), ("Ya pagaron", None),
+                                ("Rodolfo", None), ("R,", None), ("", None), (None, None)):
+            self.assertEqual(GR.marca(texto), esperado, repr(texto))
+
+    def test_el_orden_de_llegada_no_importa_y_las_ediciones_no_cambian_el_reporte(self):
+        gs = GR.agrupar([_m(3, "", 1, 0), _m(1, "J cierre", 0), _m(2, "", 0, 30)])
+        self.assertEqual(self.ids(gs), [[1, 2, 3]])
+
+    def test_turno_en_qa_por_marca_y_si_no_por_persona_y_si_no_por_hora(self):
+        zona = TU.zona("America/Mexico_City")
+        personal = GR.leer_personal("Jeremy=M; Rodolfo=V")
+        qa = GR.Reglas(zona, qa=True, personal=personal)
+        j, r = GR.agrupar([_m(1, "J cierre", 0)])[0], GR.agrupar([_m(1, "R cierre", 0)])[0]
+        self.assertEqual((qa.turno(j), qa.turno(r)), (("M", "prefijo"), ("V", "prefijo")))
+        sin = GR.agrupar([_m(1, "", 0, usuario="Rodolfo Pérez")])[0]
+        self.assertEqual(qa.turno(sin), ("V", "persona"))
+        anonimo = lambda minuto: GR.agrupar([_m(1, "", minuto, hora=3)])[0]
+        self.assertEqual([qa.turno(anonimo(m)) for m in (10, 39, 40, 45, 50, 51)],
+                         [("M", "hora"), ("M", "hora"), ("V", "hora"), ("V", "hora"), ("V", "hora"), ("M", "hora")], "minutos 40 a 50 = V")
+
+    def test_turno_en_produccion_por_persona_ignora_las_marcas_y_si_no_por_hora(self):
+        prod = GR.Reglas(TU.zona("America/Mexico_City"), qa=False, personal=GR.leer_personal("Jeremy=M;Rodolfo=V"))
+        g = GR.agrupar([_m(1, "R cierre", 0, usuario="Jeremy Gómez")])[0]
+        self.assertEqual(prod.turno(g), ("M", "persona"), "en producción manda quién lo envía, no la marca")
+        por_username = GR.agrupar([_m(1, "", 0, usuario="Rod", username="Rodolfo")])[0]
+        self.assertEqual(prod.turno(por_username), ("V", "persona"))
+        # 22:00 en México = 04:00 UTC del día siguiente; 10:00 en México = 16:00 UTC
+        noche = GR.agrupar([_m(1, "", 0, hora=4, dia=30, usuario="Dan")])[0]
+        manana = GR.agrupar([_m(1, "", 0, hora=16, usuario="Dan")])[0]
+        self.assertEqual((prod.turno(noche), prod.turno(manana)), (("V", "hora"), ("M", "hora")))
+
+    def test_lista_de_personal_mal_escrita_avisa(self):
+        for malo in ("Jeremy", "Jeremy=X", "=M"):
+            with self.assertRaises(ValueError):
+                GR.leer_personal(malo)
+        self.assertEqual(GR.leer_personal(""), {})
+
+
+def _pan(foto, fecha, *montos):
+    return {"foto": foto, "fecha": fecha, "montos": list(montos)}
+
+
+class FechasDeCierres(unittest.TestCase):
+    """Fecha por pantalla > libreta > día de llegada; un cierre por fecha y turno."""
+    LLEGADA = datetime.datetime(2026, 11, 6, 13, 42)
+
+    def cierres(self, pantallas, libretas, llegada=None, turno="M", existentes=()):
+        return FE.marcar_repetidos(FE.cierres_del_reporte(pantallas, libretas, llegada or self.LLEGADA, turno), existentes)
+
+    def test_la_fecha_de_la_pantalla_manda_y_despues_la_de_la_libreta_y_al_final_la_de_llegada(self):
+        c = self.cierres([_pan("p1", "2026-11-04", 1645)], [_pan("l1", "2026-11-03", 1645)])[0]
+        self.assertEqual((str(c["fecha"]), c["origen_fecha"], c["estado"]), ("2026-11-04", "pantalla", "amarillo"))
+        self.assertIn("no coinciden", c["observaciones"])
+        c = self.cierres([_pan("p1", None, 172)], [_pan("l1", "2026-11-05", 172)])[0]
+        self.assertEqual((str(c["fecha"]), c["origen_fecha"], c["estado"]), ("2026-11-05", "libreta", "verde"))
+        c = self.cierres([_pan("p1", "2026-11-02", 400)], [_pan("l1", None, 400)])[0]
+        self.assertEqual((str(c["fecha"]), c["origen_fecha"], c["estado"]), ("2026-11-02", "pantalla", "verde"))
+        c = self.cierres([_pan("p1", None, 172)], [_pan("l1", None, 172)])[0]
+        self.assertEqual((str(c["fecha"]), c["origen_fecha"], c["estado"]), ("2026-11-06", "recepcion", "amarillo"))
+        self.assertIn("se tomó el día en que llegó el mensaje", c["observaciones"])
+
+    def test_lote_de_tres_dias_cada_pantalla_con_su_libreta_por_el_monto(self):
+        # Jeremy manda 3 cierres juntos y las fotos llegan revueltas
+        pantallas = [_pan("p1", "2026-11-04", 1645, 1645), _pan("p2", "2026-11-05", 70, 70), _pan("p3", "2026-11-06", 172, 172)]
+        libretas = [_pan("l3", None, 172, 172), _pan("l1", None, 1645, 1645), _pan("l2", "2026-11-05", 70, 70)]
+        cs = {c["pantalla"]: c for c in self.cierres(pantallas, libretas)}
+        self.assertEqual({k: (v["libreta"], str(v["fecha"])) for k, v in cs.items()},
+                         {"p1": ("l1", "2026-11-04"), "p2": ("l2", "2026-11-05"), "p3": ("l3", "2026-11-06")})
+        self.assertTrue(all(v["estado"] == "verde" for v in cs.values()))
+
+    def test_los_montos_pueden_diferir_un_poco_pero_se_toma_el_mas_cercano(self):
+        # sistema 766 (morralla 716) y libreta 716: el cierre del 03/11 de Rodolfo; el otro par es de otro día
+        pantallas = [_pan("p1", "2026-11-03", 766, 716), _pan("p2", "2026-11-04", 905, 935)]
+        libretas = [_pan("l2", None, 935, 935), _pan("l1", None, 716, 766)]
+        cs = {c["pantalla"]: c["libreta"] for c in self.cierres(pantallas, libretas, turno="V")}
+        self.assertEqual(cs, {"p1": "l1", "p2": "l2"})
+
+    def test_emparejamiento_dudoso_y_fotos_sin_pareja_se_marcan(self):
+        c = self.cierres([_pan("p1", "2026-11-04", 500), _pan("p2", "2026-11-05", 505)], [_pan("l1", None, 502), _pan("l2", None, 504)])
+        self.assertTrue(any("no es claro" in x["observaciones"] for x in c))
+        sola = self.cierres([_pan("p1", "2026-11-04", 500)], [])[0]
+        self.assertEqual((sola["libreta"], sola["estado"]), (None, "amarillo"))
+        self.assertIn("Falta la foto de la libreta", sola["observaciones"])
+        lejos = self.cierres([_pan("p1", "2026-11-04", 100), _pan("p2", "2026-11-05", 3000)], [_pan("l1", None, 99999)])
+        self.assertEqual(sum(1 for x in lejos if x["pantalla"] and x["libreta"]), 0, "montos que no se parecen no se emparejan")
+
+    def test_un_cierre_por_fecha_y_turno_el_repetido_se_registra_en_rojo(self):
+        cs = self.cierres([_pan("p1", "2026-11-04", 800), _pan("p2", "2026-11-04", 90)], [_pan("l1", None, 800), _pan("l2", None, 90)])
+        self.assertEqual([c["estado"] for c in cs], ["verde", "rojo"])
+        self.assertIn("cierre repetido", cs[1]["observaciones"])
+        ya = self.cierres([_pan("p1", "2026-11-04", 800)], [_pan("l1", None, 800)], existentes=[("2026-11-04", "M")])[0]
+        self.assertEqual(ya["estado"], "rojo")
+        otro_turno = self.cierres([_pan("p1", "2026-11-04", 800)], [_pan("l1", None, 800)], existentes=[("2026-11-04", "V")])[0]
+        self.assertEqual(otro_turno["estado"], "verde")
+
+    def con_total(self, cierres, *totales):
+        for c, t in zip(cierres, totales):
+            c["total"] = t
+        return cierres
+
+    def test_mismo_monto_se_rechaza_y_monto_distinto_va_en_rojo(self):
+        base = FE.cierres_del_reporte([_pan("p1", "2026-11-04", 800)], [_pan("l1", None, 800)], self.LLEGADA, "M")
+        for total, esperado in ((800, "rechazado"), (805, "rechazado"), (795, "rechazado"), (806, "rojo"), (794, "rojo"), (None, "rojo")):
+            c = self.con_total([dict(base[0])], total)
+            FE.marcar_repetidos(c, existentes=[("2026-11-04", "M", 800)])
+            self.assertEqual(c[0]["estado"], esperado, total)
+        c = self.con_total([dict(base[0])], 806)
+        FE.marcar_repetidos(c, existentes=[("2026-11-04", "M", 800)])
+        self.assertIn("monto distinto", c[0]["observaciones"])
+        c = self.con_total([dict(base[0])], 800)
+        FE.marcar_repetidos(c, existentes=[("2026-11-04", "M")])
+        self.assertEqual(c[0]["estado"], "rojo", "si no se conoce el monto de lo que ya hay, no se rechaza: se registra en rojo")
+
+    def test_dentro_del_mismo_reporte_el_rechazado_no_ocupa_la_llave(self):
+        lote = FE.cierres_del_reporte([_pan("a", "2026-11-04", 800), _pan("b", "2026-11-04", 800), _pan("c", "2026-11-04", 90)],
+                                      [_pan("la", None, 800), _pan("lb", None, 800), _pan("lc", None, 90)], self.LLEGADA, "M")
+        self.con_total(lote, 800, 802, 90)
+        FE.marcar_repetidos(lote)
+        estados = {c["pantalla"]: c["estado"] for c in lote}
+        self.assertEqual((estados["b"], estados["c"]), ("rechazado", "rojo"))
+        self.assertNotIn(estados["a"], ("rechazado", "rojo"), "el primero se queda con la llave (amarillo solo por el emparejamiento dudoso de montos iguales)")
+
+    def test_fecha_de_llegada_repetida_dice_que_no_se_conoce_la_fecha_real_y_pierde_contra_la_vista_en_fotos(self):
+        sin_fecha, con_fecha = self.cierres([_pan("a", None, 100)], [_pan("la", None, 100)])[0], None
+        lote = FE.cierres_del_reporte([_pan("a", None, 100)], [_pan("la", None, 100)], self.LLEGADA, "M") + \
+            FE.cierres_del_reporte([_pan("b", "2026-11-06", 700)], [_pan("lb", None, 700)], self.LLEGADA, "M")
+        lote = FE.marcar_repetidos(lote)
+        por_foto = {c["pantalla"]: c for c in lote}
+        self.assertEqual((por_foto["b"]["estado"], por_foto["a"]["estado"]), ("verde", "rojo"), "la de fecha vista en fotos se queda con la llave")
+        self.assertIn("no se conoce la fecha real", por_foto["a"]["observaciones"])
+        self.assertIn("2026-11-06", por_foto["a"]["observaciones"])
+
+    def test_batch_sin_fechas_el_primero_se_queda_y_los_demas_van_en_rojo(self):
+        cs = self.cierres([_pan("p1", None, 100), _pan("p2", None, 200), _pan("p3", None, 300)],
+                          [_pan("l1", None, 100), _pan("l2", None, 200), _pan("l3", None, 300)])
+        self.assertEqual(sorted(c["estado"] for c in cs), ["amarillo", "rojo", "rojo"])
+
+    def test_el_v_que_llega_despues_de_medianoche_es_del_dia_anterior(self):
+        c = self.cierres([_pan("p", None, 50)], [_pan("l", None, 50)], llegada=datetime.datetime(2026, 11, 7, 0, 20), turno="V")[0]
+        self.assertEqual(str(c["fecha"]), "2026-11-06")
+        c = self.cierres([_pan("p", None, 50)], [_pan("l", None, 50)], llegada=datetime.datetime(2026, 11, 7, 0, 20), turno="M")[0]
+        self.assertEqual(str(c["fecha"]), "2026-11-07")
+
+
+class ImportarWhatsApp(unittest.TestCase):
+    CHAT = ("2/11/2026, 10:55\u202fp.\u00a0m. - Rodolfo Coach: \u200eIMG-20261102-WA0000.jpg (archivo adjunto)\n"
+            "2/11/2026, 10:55\u202fp.\u00a0m. - Rodolfo Coach: \u200eIMG-20261102-WA0001.jpg (archivo adjunto)\n"
+            "Les comparto el cierre\n"
+            "2/11/2026, 10:55 p. m. - Rodolfo Coach: \u200eIMG-20261102-WA0002.jpg (archivo adjunto)\n"
+            "3/11/2026, 7:16 a. m. - Jeremy Ruiz: Buenos días\n"
+            "primera línea\n"
+            "y segunda línea\n"
+            "3/11/2026, 12:05 p. m. - Richi Esgo: Ok\n"
+            "3/11/2026, 12:06 a. m. - Richi Esgo: \u200eAUD-1.opus (archivo adjunto)\n")
+
+    def setUp(self):
+        self.raiz = tempfile.mkdtemp()
+        self.fotos = os.path.join(self.raiz, "fotos_origen"); os.makedirs(self.fotos)
+        for n in ("IMG-20261102-WA0000.jpg", "IMG-20261102-WA0001.jpg"):             # la WA0002 no viene en la exportación
+            open(os.path.join(self.fotos, n), "wb").write(b"JPG-" + n.encode())
+        self.chat = os.path.join(self.raiz, "chat.txt")
+        open(self.chat, "w", encoding="utf-8").write(self.CHAT)
+        self.destino = os.path.join(self.raiz, "destino")
+
+    def tearDown(self):
+        shutil.rmtree(self.raiz, ignore_errors=True)
+
+    def importar(self):
+        r = WA.importar(self.chat, self.fotos, self.destino)
+        al = AL.Almacen(os.path.join(self.destino, "telegram"))
+        self.addCleanup(al.con.close)
+        return r, {m["message_id"]: dict(m) for m in al.con.execute("SELECT * FROM mensajes")}, al
+
+    def test_lee_horas_en_espanol_pies_de_foto_y_mensajes_de_varias_lineas(self):
+        r, m, al = self.importar()
+        self.assertEqual((r["mensajes"], r["fotos"]), (6, 4))
+        self.assertEqual(m[2]["texto"], "Les comparto el cierre", "el pie de la foto va en el mismo mensaje")
+        self.assertEqual(m[4]["texto"], "Buenos días\nprimera línea\ny segunda línea")
+        self.assertEqual((m[1]["enviado_local"], m[1]["enviado_utc"]), ("2026-11-02 22:55:00", "2026-11-03T04:55:00Z"), "10:55 p. m. de México")
+        self.assertEqual(m[5]["enviado_local"][11:16], "12:05", "12:05 p. m. es mediodía")
+        self.assertEqual(m[6]["enviado_local"][11:16], "00:06", "12:06 a. m. es pasada la medianoche")
+        self.assertEqual(m[6]["adjunto"], "voice")
+
+    def test_misma_estructura_que_telegram_fotos_albumes_y_orden_en_el_minuto(self):
+        r, m, al = self.importar()
+        self.assertEqual([m[i]["enviado_local"][-2:] for i in (1, 2, 3)], ["00", "01", "02"], "el orden del archivo dentro del minuto")
+        self.assertEqual(m[1]["media_group_id"], m[2]["media_group_id"])
+        self.assertIsNotNone(m[1]["media_group_id"]); self.assertIsNone(m[4]["media_group_id"])
+        with open(al.ruta_foto(m[1]["foto"]), "rb") as f:
+            self.assertEqual(f.read(), b"JPG-IMG-20261102-WA0000.jpg")
+        self.assertEqual((m[3]["foto"], r["fotos_faltantes"]), (None, ["IMG-20261102-WA0002.jpg"]))
+        self.assertIn("no trae el archivo", m[3]["foto_error"])
+        self.assertEqual(m[1]["usuario"], "Rodolfo Coach"); self.assertEqual(m[1]["usuario_id"], m[2]["usuario_id"])
+        self.assertNotEqual(m[1]["usuario_id"], m[4]["usuario_id"])
+
+    def test_el_modulo_siguiente_lo_ve_igual_que_un_mensaje_de_telegram(self):
+        r, m, al = self.importar()
+        pendientes = al.sin_procesar(quietud_seg=0, ahora=AL.ahora_utc() + datetime.timedelta(days=1))
+        self.assertTrue(pendientes)
+        reglas = GR.Reglas(TU.zona("America/Mexico_City"), personal=GR.leer_personal("Jeremy=M;Rodolfo=V"))
+        filas = list(al.con.execute("SELECT * FROM mensajes ORDER BY enviado_utc, message_id"))
+        turnos = [reglas.turno(g)[0] for g in GR.agrupar(filas) if g["dueno"] is None and g["mensajes"][0]["usuario"] != "Richi Esgo"]
+        self.assertEqual(turnos, ["V", "M"], "Rodolfo = V y Jeremy = M")
+
+    def test_importar_dos_veces_no_duplica(self):
+        self.importar()
+        r, m, al = self.importar()
+        self.assertEqual(len(m), 6)
+
+
+class ModoQA(Base):
+    """TG_AMBIENTE=qa: una hora vale un día."""
+
+    def entorno(self, **extra):
+        return {"TG_TOKEN": TOKEN, "DB_DIR": self.raiz, "TG_CHATS": self.cadena, "TG_AMBIENTE": "qa", **extra}
+
+    def hace(self, minutos, mid, texto="x", foto=True):
+        cuando = datetime.datetime.now(TU.zona("America/Mexico_City")) - datetime.timedelta(minutes=minutos)
+        self.sim.mensaje(CIERRES, mid, texto, cuando=cuando, fotos=[self.sim.foto(f"qa{mid:08d}", b"X")] if foto else None)
+
+    def test_la_politica_se_comprime_24_veces(self):
+        r = RE.desde_entorno(self.entorno())
+        p = r.pol
+        self.assertEqual((p.fotos_dias * 24, p.alerta_horas, p.mensajes_dias * 24, p.mantenimiento_seg, p.repetir_aviso_horas * 60),
+                         (1.0, 1.0, 30.0, 150.0, 60.0))
+        self.assertTrue(r.reglas.qa)
+        r.al.con.close()
+        prod = RE.desde_entorno({**self.entorno(), "TG_AMBIENTE": ""})
+        self.assertEqual((prod.pol.fotos_dias, prod.pol.alerta_horas, prod.pol.mantenimiento_seg, prod.reglas.qa), (1.0, 24.0, 3600.0, False))
+        prod.al.con.close()
+
+    def test_otros_valores_tambien_se_comprimen(self):
+        r = RE.desde_entorno(self.entorno(TG_CONSERVAR_DIAS="2", TG_ALERTA_HORAS="48"))
+        self.assertEqual((r.pol.fotos_dias * 24, r.pol.alerta_horas), (2.0, 2.0))
+        r.al.con.close()
+
+    def test_una_foto_de_mas_de_una_hora_se_borra_y_una_de_media_hora_no(self):
+        self.rec = self.rec_qa()
+        self.hace(90, 1); self.hace(30, 2)
+        self.rec.ciclo()
+        self.rec.mantenimiento()
+        f = {m["message_id"]: m for m in self.filas()}
+        self.assertIsNone(f[1]["foto"]); self.assertIsNotNone(f[2]["foto"])
+
+    def rec_qa(self):
+        self.rec.al.con.close()
+        r = RE.desde_entorno(self.entorno(TG_API_URL=self.sim.url))
+        r.espacio = 0
+        r.dormir = lambda s: None
+        return r
+
+    def test_lectura_simulada_hace_que_el_aviso_salga_a_la_hora(self):
+        self.rec = self.rec_qa()
+        self.rec.simular_lectura = True
+        self.hace(90, 1, "R cierre que nunca se registró")
+        self.hace(10, 2, "reciente")
+        self.rec.ciclo()
+        self.rec.al.latido_lectura()                                  # lo que hace correr() en cada vuelta
+        self.rec.mantenimiento()
+        e = self.sim.enviados
+        self.assertEqual((len(e), e[0]["chat_id"]), (1, OPERACIONES))
+        self.assertIn("más de 1 h", e[0]["text"]); self.assertIn("#1", e[0]["text"]); self.assertNotIn("#2", e[0]["text"])
+        self.assertIsNotNone({m["message_id"]: m for m in self.filas()}[1]["foto"], "lo pendiente no se borra")
+        self.rec.mantenimiento(AL.ahora_utc() + datetime.timedelta(minutes=30))
+        self.assertEqual(len(self.sim.enviados), 1, "no se repite antes de una hora")
+        self.rec.al.latido_lectura(AL.ahora_utc() + datetime.timedelta(minutes=62))
+        self.rec.mantenimiento(AL.ahora_utc() + datetime.timedelta(minutes=65))
+        self.assertEqual(len(self.sim.enviados), 2, "se repite cada hora (= cada día en producción)")
+
+    def test_el_bucle_arranca_en_qa_y_dice_como_corre(self):
+        import io, contextlib
+        self.rec = self.rec_qa()
+        self.rec.simular_lectura = True
+        self.rec.chats = RE.leer_chats(self.cadena)
+        salida = io.StringIO()
+        vueltas = []
+        with contextlib.redirect_stdout(salida):
+            self.rec.correr(parar=lambda: (vueltas.append(1), len(vueltas) > 1)[1])
+        t = salida.getvalue()
+        self.assertIn("MODO QA", t); self.assertIn("1 hora = 1 día", t); self.assertIn("limpieza cada 2.5 min", t)
+        self.assertTrue(self.rec.al.lectura_activa())
 
 
 class Envio(Base):

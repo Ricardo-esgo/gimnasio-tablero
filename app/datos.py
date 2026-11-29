@@ -22,6 +22,7 @@ TURNOS_USUALES = ("M", "V", "TM", "TD")
 TIPOS_EGRESO_BASE = ["Nómina", "Renta", "Mercancia", "Insumos", "Servicios"]
 ESTADOS = ("verde", "amarillo", "rojo")   # semáforo de la situación de un registro: coherente / inconsistencia leve / grave
 GRANDE = 50_000
+TOLERANCIA_REPETIDO = 5.0     # pesos: mismo fecha, turno y monto (hasta esta diferencia) = el mismo cierre mandado otra vez
 MAX_MONTO = 10_000_000
 MIN_CLAVE = 8
 PERFILES = ("admin", "user")
@@ -521,14 +522,14 @@ def registrar_lote(con, tabla_defecto, items, hoy=None, reloj=None, max_lote=200
     """Alta de registros nuevos. Todo o nada: si uno falla, no se escribe ninguno.
 
     Cada registro queda con revisado = 0 y su origen anotado en la bitácora. Reenviar el mismo (mismo id_origen y mismos datos)
-    es seguro: responde sin_cambios. Un registro que ya existe con otros datos, o que se eliminó en la revisión, se rechaza (409):
+    es seguro: responde sin_cambios. Un registro que ya existe con otros datos, o que se eliminó en la revisión, se rechaza (409); un cierre de una fecha y turno que ya existen se rechaza si trae el mismo monto (±5 pesos) y se registra en rojo si el monto es distinto:
     las correcciones se hacen en la pantalla de Revisión, no por la API.
     """
     if not isinstance(items, list) or not items:
         raise ErrorValidacion("el lote está vacío")
     if len(items) > max_lote:
         raise ErrorValidacion(f"el lote trae {len(items)} registros; el máximo es {max_lote}")
-    errores, conflictos, planes, vistos = [], [], [], set()
+    errores, conflictos, planes, vistos, claves_cierre = [], [], [], set(), {}
     _transaccion(con)
     try:
         for n, it in enumerate(items, 1):
@@ -575,10 +576,27 @@ def registrar_lote(con, tabla_defecto, items, hoy=None, reloj=None, max_lote=200
                     conflictos.append(pre + f"'{id_origen}' ya está registrado con otros datos (id {previa['registro_id']}); corrígelo en la pantalla de Revisión")
                 continue
             if tabla == "ingresos":
-                dup = con.execute("SELECT id FROM ingresos WHERE fecha=? AND turno=?", (v["fecha"], v["turno"])).fetchone()
-                if dup:
-                    conflictos.append(pre + f"ya existe un cierre del turno {v['turno']} del {v['fecha']} (id {dup['id']}); la API solo agrega cierres nuevos")
+                # Solo puede haber un cierre por fecha y turno.
+                #  - mismo monto (diferencia de TOLERANCIA_REPETIDO pesos o menos): es el mismo cierre mandado otra vez, se RECHAZA;
+                #  - monto distinto: se registra en rojo con el motivo, para que se revise cuál es el correcto o cuál es la fecha real.
+                clave = (v["fecha"], v["turno"])
+                total_nuevo = round(sum(v[c] for c in CAMPOS_ING), 2)
+                previos = con.execute("SELECT id, total FROM ingresos WHERE fecha=? AND turno=?", clave).fetchall()
+                igual = next((r for r in previos if abs(r["total"] - total_nuevo) <= TOLERANCIA_REPETIDO), None)
+                if igual:
+                    conflictos.append(pre + f"ya existe un cierre del turno {v['turno']} del {v['fecha']} con el mismo monto (id {igual['id']}, total "
+                                      f"{mxn(igual['total'])}); la API no vuelve a cargar un cierre igual")
                     continue
+                if any(abs(t - total_nuevo) <= TOLERANCIA_REPETIDO for t in claves_cierre.get(clave, [])):
+                    conflictos.append(pre + f"este envío trae otro cierre del turno {v['turno']} del {v['fecha']} con el mismo monto")
+                    continue
+                if previos or clave in claves_cierre:
+                    donde = f"(id {previos[0]['id']}, total {mxn(previos[0]['total'])})" if previos else "(otro de este mismo envío)"
+                    avisos = [a for a in avisos if not a.startswith("Ya existe un cierre")]
+                    avisos.append(f"ERROR: cierre repetido con monto distinto. Ya existe un cierre del turno {v['turno']} del {v['fecha']} {donde} y solo "
+                                  "puede haber uno por fecha y turno; se registra de todos modos para no perder el dato. Revisa cuál es el correcto o cuál es la fecha real.")
+                    estado = "rojo"
+                claves_cierre.setdefault(clave, []).append(total_nuevo)
             planes.append(("agregado", tabla, id_origen, None, avisos, v, estado, it))
         if errores:
             raise ErrorValidacion(errores)

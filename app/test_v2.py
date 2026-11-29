@@ -441,14 +441,46 @@ class Servidor(unittest.TestCase):
         self.assertEqual(self.llamar("POST", "/api/v1/ingresos", p, token="tw")[1]["resumen"], {"sin_cambios": 1})
         st, j, _ = self.llamar("POST", "/api/v1/ingresos", dict(p, mem_efectivo=1234), token="tw")   # otros datos, mismo origen
         self.assertEqual(st, 409)
-        st, j, _ = self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m2"), token="tw")   # mismo fecha+turno, otro origen
-        self.assertEqual(st, 409)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM ingresos").fetchone()[0], 1)
+        # mismo fecha+turno y mismo monto (hasta 5 pesos de diferencia), otro origen: es el mismo cierre mandado otra vez -> se rechaza
+        for extra in (0, 5, -5):
+            st, j, _ = self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m2", mem_efectivo=1000 + extra), token="tw")
+            self.assertEqual(st, 409, extra)
+            self.assertIn("mismo monto", j["error"])
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM ingresos").fetchone()[0], 1)
+        # mismo fecha+turno pero monto distinto por más de 5 pesos: se registra en rojo con el motivo
+        st, j, _ = self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m3", mem_efectivo=1006), token="tw")
+        self.assertEqual((st, j["resumen"]), (200, {"agregado": 1}))
+        self.assertTrue(any("cierre repetido" in a for a in j["resultados"][0]["advertencias"]))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM ingresos").fetchone()[0], 2)
+        estados = {r[0]: r[1] for r in self.con.execute("SELECT b.id_origen, i.estado FROM bitacora b JOIN ingresos i ON i.id=b.registro_id")}
+        self.assertEqual(estados, {"m1": "verde", "m3": "rojo"})
+        self.assertIn("cierre repetido", self.con.execute("SELECT observaciones FROM bitacora WHERE id_origen='m3'").fetchone()[0])
+        self.assertEqual(self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m3", mem_efectivo=1006), token="tw")[1]["resumen"], {"sin_cambios": 1},
+                         "reenviar el repetido no crea otro")
+        self.assertEqual(self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m4", mem_efectivo=1008), token="tw")[0], 409,
+                         "ya hay uno en rojo con ese monto")
+        self.con.execute("DELETE FROM ingresos WHERE id=(SELECT registro_id FROM bitacora WHERE id_origen='m3')")
+        self.con.execute("DELETE FROM bitacora WHERE id_origen='m3'")
         # borrado en la pantalla: la API no lo vuelve a cargar
         ck = self.entrar()
         rid = self.con.execute("SELECT id FROM ingresos").fetchone()[0]
         self.llamar("DELETE", f"/api/admin/ingresos/{rid}", cookie=ck)
         self.assertEqual(self.llamar("POST", "/api/v1/ingresos", p, token="tw")[0], 409)
+
+    def test_cierre_repetido_dentro_del_mismo_envio(self):
+        lote = [dict(CIERRE, tabla="ingresos", id_origen="p1"), dict(CIERRE, tabla="ingresos", id_origen="p2", mem_efectivo=700),
+                dict(CIERRE, tabla="ingresos", id_origen="p3", turno="V")]
+        st, j, _ = self.llamar("POST", "/api/v1/registros", lote, token="tw")
+        self.assertEqual((st, j["resumen"]), (200, {"agregado": 3}))
+        estados = {r[0]: r[1] for r in self.con.execute("SELECT b.id_origen, i.estado FROM bitacora b JOIN ingresos i ON i.id=b.registro_id")}
+        self.assertEqual(estados, {"p1": "verde", "p2": "rojo", "p3": "verde"}, "monto distinto: el segundo va en rojo")
+        self.assertTrue(any("otro de este mismo envío" in a for a in j["resultados"][1]["advertencias"]))
+        # el mismo monto dentro del envío se rechaza (todo o nada)
+        lote = [dict(CIERRE, tabla="ingresos", fecha="2026-11-21", id_origen="q1"), dict(CIERRE, tabla="ingresos", fecha="2026-11-21", id_origen="q2")]
+        st, j, _ = self.llamar("POST", "/api/v1/registros", lote, token="tw")
+        self.assertEqual(st, 409)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM ingresos WHERE fecha='2026-11-21'").fetchone()[0], 0)
 
     def test_api_estricta(self):
         for extra, codigo in [({"revisado": 1}, 422), ({"total": 5}, 422), ({"basura": 1}, 422), ({"estado": "azul"}, 422)]:

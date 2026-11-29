@@ -49,6 +49,9 @@ services:
       TG_ALERTA_HORAS: ${TG_ALERTA_HORAS:-}             # horas sin registrar antes de avisar (vacío = lo mismo que TG_CONSERVAR_DIAS)
       TG_ALERTAS_ALIAS: ${TG_ALERTAS_ALIAS:-operaciones} # alias del chat donde se publican las alertas
       TG_FOTOS_MAX_MB: ${TG_FOTOS_MAX_MB:-1024}
+      TG_AMBIENTE: ${TG_AMBIENTE:-}                    # «qa» = una hora vale un día (retención, avisos) y turnos por marca J/R
+      TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}      # turno fijo por persona, p. ej. Jeremy=M;Rodolfo=V
+      TG_QA_SIMULAR_LECTURA: ${TG_QA_SIMULAR_LECTURA:-} # solo QA: 1 = finge que la lectura con Claude está viva (prueba los avisos)
       TG_FOTOS_DIR: ${TG_FOTOS_DIR:-}                  # /fotos si las fotos van a otro disco (ver TG_FOTOS_RUTA_HOST)
       TZ: ${TZ:-America/Mexico_City}
     volumes:

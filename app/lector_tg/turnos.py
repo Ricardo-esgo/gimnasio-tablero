@@ -14,8 +14,11 @@ def zona(nombre):
         return datetime.timezone(datetime.timedelta(hours=-6))
 
 
-def turno_de_llegada(llegada):
-    """Turno de un REPORTE DE CIERRE según su hora de llegada: de 21:30 a 23:30 es V; cualquier otro horario es M."""
+def turno_de_llegada(llegada, qa=False):
+    """Turno de un REPORTE DE CIERRE según su hora de llegada: de 21:30 a 23:30 es V; cualquier otro horario es M.
+    En QA (una hora = un día) la ventana de V son los minutos 40 a 50 de cada hora."""
+    if qa:
+        return "V" if 40 <= llegada.minute <= 50 else "M"
     t = llegada.time()
     return "V" if HORA_V_DESDE <= t <= HORA_V_HASTA else "M"
 

@@ -9,6 +9,7 @@ import urllib.error
 
 from . import almacen as AL
 from . import turnos as TU
+from . import grupos as GR
 from .api import ErrorTelegram, TelegramAPI
 
 ADJUNTOS = ("photo", "document", "video", "video_note", "voice", "audio", "animation", "sticker")
@@ -29,21 +30,32 @@ def leer_chats(texto):
     return chats
 
 
-class Politica:
-    """Cuánto se guarda y cuándo se avisa. Los valores por omisión son los de producción."""
+def duracion(horas):
+    return f"{horas / 24:g} día(s)" if horas >= 24 else f"{horas:g} h"
 
-    def __init__(self, fotos_dias=1.0, mensajes_dias=30.0, tope_fotos_mb=1024, alerta_horas=None, alias_alertas="operaciones"):
-        self.fotos_dias = fotos_dias                        # una foto ya procesada no se conserva más de esto
-        self.mensajes_dias = mensajes_dias                  # el texto y los datos del mensaje (pesan casi nada)
+
+class Politica:
+    """Cuánto se guarda y cuándo se avisa. Los valores por omisión son los de producción.
+    `escala` > 1 comprime el tiempo para probar (QA: 24 = una hora vale un día)."""
+
+    def __init__(self, fotos_dias=1.0, mensajes_dias=30.0, tope_fotos_mb=1024, alerta_horas=None, alias_alertas="operaciones", escala=1.0):
+        self.escala = escala
+        self.fotos_dias = fotos_dias / escala                # una foto ya procesada no se conserva más de esto
+        self.mensajes_dias = mensajes_dias / escala          # el texto y los datos del mensaje (pesan casi nada)
         self.tope_fotos_mb = tope_fotos_mb
-        self.alerta_horas = alerta_horas if alerta_horas is not None else fotos_dias * 24    # sin registrar más de esto = algo anda mal
-        self.alias_alertas = alias_alertas                  # el chat donde se avisa (alias en TG_CHATS)
+        self.alerta_horas = (alerta_horas if alerta_horas is not None else fotos_dias * 24) / escala   # sin registrar más de esto = algo anda mal
+        self.alias_alertas = alias_alertas                   # el chat donde se avisa (alias en TG_CHATS)
+        self.mantenimiento_seg = 3600 / escala               # cada cuánto se limpia y se revisa lo pendiente
+        self.repetir_aviso_horas = 24 / escala               # mientras algo siga pendiente, el aviso se repite con esta frecuencia
 
 
 class Receptor:
-    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=3.1, politica=None):
+    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=3.1, politica=None, reglas=None,
+                 simular_lectura=False):
         self.api, self.al, self.chats, self.zona = api, almacen, chats, zona
         self.pol = politica or Politica()
+        self.reglas = reglas or GR.Reglas(zona)
+        self.simular_lectura = simular_lectura               # solo QA: finge que la lectura con Claude está viva para probar los avisos
         self.dormir, self.reloj, self.espacio = dormir, reloj, espacio_envios
         self._ultimo_envio = {}
 
@@ -169,10 +181,10 @@ class Receptor:
         sin_lectura = not self.al.lectura_activa(ahora)
         fotos = self.al.purgar_fotos(self.pol.fotos_dias * 24, ahora, todo=sin_lectura)
         if fotos:
-            log(f"Limpieza: se borraron {fotos} fotos con más de {self.pol.fotos_dias:g} día(s)" + (" (la lectura no está activa)" if sin_lectura else ""))
+            log(f"Limpieza: se borraron {fotos} fotos con más de {duracion(self.pol.fotos_dias * 24)}" + (" (la lectura no está activa)" if sin_lectura else ""))
         n = self.al.purgar(self.pol.mensajes_dias, ahora, todo=sin_lectura)
         if n:
-            log(f"Limpieza: se borraron {n} mensajes con más de {self.pol.mensajes_dias:g} días")
+            log(f"Limpieza: se borraron {n} mensajes con más de {duracion(self.pol.mensajes_dias * 24)}")
         borradas, tam = self.al.purgar_por_tamano(self.pol.tope_fotos_mb * 1024 * 1024, todo=sin_lectura)
         if borradas:
             log(f"Tope de espacio: se borraron {borradas} fotos; las fotos ocupan {tam / 1048576:.0f} MB")
@@ -192,7 +204,7 @@ class Receptor:
         if not vencidos:
             return 0
         ultimo = self.al.estado_valor("ultimo_aviso_pendientes")
-        repetir = ultimo is None or ultimo < AL.iso(ahora - datetime.timedelta(hours=24))
+        repetir = ultimo is None or ultimo < AL.iso(ahora - datetime.timedelta(hours=self.pol.repetir_aviso_horas))
         if not (repetir or any(not m["alertado_utc"] for m in vencidos)):
             return 0
         chat = self._chat_alertas()
@@ -243,8 +255,14 @@ class Receptor:
         yo = self.conectar(parar)
         permitidos = ", ".join(f"{c['alias']} ({i})" for i, c in self.chats.items()) or "ninguno"
         log(f"Conectado como @{yo.get('username')}. Chats permitidos: {permitidos}")
-        log(f"Retención: fotos {self.pol.fotos_dias:g} día(s), mensajes {self.pol.mensajes_dias:g} días, tope de fotos {self.pol.tope_fotos_mb} MB; "
-            f"aviso si algo lleva más de {self.pol.alerta_horas:g} h sin registrarse (chat «{self.pol.alias_alertas}»).")
+        if self.pol.escala != 1:
+            log(f"MODO QA: el tiempo corre {self.pol.escala:g} veces más rápido (1 hora = 1 día). Turnos: marca J = M, marca R = V; "
+                f"sin marca, minutos 40 a 50 de cada hora = V.")
+        if self.simular_lectura:
+            log("MODO QA: se finge que la lectura con Claude está viva; los mensajes quedan pendientes y se probarán los avisos.")
+        log(f"Retención: fotos {duracion(self.pol.fotos_dias * 24)}, mensajes {duracion(self.pol.mensajes_dias * 24)}, tope de fotos {self.pol.tope_fotos_mb} MB; "
+            f"aviso si algo lleva más de {duracion(self.pol.alerta_horas)} sin registrarse (chat «{self.pol.alias_alertas}»); "
+            f"limpieza cada {duracion(self.pol.mantenimiento_seg / 3600) if self.pol.mantenimiento_seg >= 3600 else f'{self.pol.mantenimiento_seg / 60:g} min'}.")
         if not self.chats:
             log("AVISO: TG_CHATS está vacío; solo se registran los chats que escriban al bot para que puedas configurarlos.")
         espera, ultimo_mant = 1, 0
@@ -252,8 +270,10 @@ class Receptor:
             try:
                 self.ciclo()
                 self.latido()
+                if self.simular_lectura:
+                    self.al.latido_lectura()
                 espera = 1
-                if time.time() - ultimo_mant > 3600:
+                if time.time() - ultimo_mant > self.pol.mantenimiento_seg:
                     ultimo_mant = time.time()
                     self.mantenimiento()
             except ErrorTelegram as e:
@@ -277,11 +297,21 @@ def desde_entorno(entorno=os.environ):
     carpeta = os.path.join(entorno.get("DB_DIR", "/datos"), "telegram")
     api = TelegramAPI(token, entorno.get("TG_API_URL", "https://api.telegram.org"))
     almacen = AL.Almacen(carpeta, entorno.get("TG_FOTOS_DIR") or None)
-    pol = Politica(fotos_dias=float(entorno.get("TG_CONSERVAR_DIAS") or 1), mensajes_dias=float(entorno.get("TG_CONSERVAR_MENSAJES_DIAS") or 30),
+    qa = (entorno.get("TG_AMBIENTE") or "").strip().lower() == "qa"
+    pol = Politica(escala=24.0 if qa else 1.0, fotos_dias=float(entorno.get("TG_CONSERVAR_DIAS") or 1), mensajes_dias=float(entorno.get("TG_CONSERVAR_MENSAJES_DIAS") or 30),
                    tope_fotos_mb=int(entorno.get("TG_FOTOS_MAX_MB") or 1024),
                    alerta_horas=float(entorno["TG_ALERTA_HORAS"]) if entorno.get("TG_ALERTA_HORAS") else None,
                    alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones")
-    return Receptor(api, almacen, leer_chats(entorno.get("TG_CHATS", "")), TU.zona(entorno.get("TZ", "America/Mexico_City")), politica=pol)
+    zona = TU.zona(entorno.get("TZ", "America/Mexico_City"))
+    return Receptor(api, almacen, leer_chats(entorno.get("TG_CHATS", "")), zona, politica=pol, reglas=reglas_desde_entorno(entorno),
+                    simular_lectura=qa and (entorno.get("TG_QA_SIMULAR_LECTURA") or "").strip().lower() in ("1", "si", "sí", "true"))
+
+
+def reglas_desde_entorno(entorno=os.environ):
+    qa = (entorno.get("TG_AMBIENTE") or "").strip().lower() == "qa"
+    ventana = float(entorno.get("TG_VENTANA_MIN") or GR.VENTANA_SEG / 60) * 60
+    return GR.Reglas(TU.zona(entorno.get("TZ", "America/Mexico_City")), qa=qa, personal=GR.leer_personal(entorno.get("TG_TURNOS_PERSONAL", "")),
+                     ventana_seg=ventana)
 
 
 def salud(entorno=os.environ, maximo=180):
