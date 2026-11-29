@@ -73,6 +73,19 @@ class Conciliar(unittest.TestCase):
         self.assertEqual(r["estado"], "rojo")
         self.assertEqual(r["mer_efectivo"], 90)                                # la diferencia queda en mercancías
 
+    def test_linea_mal_leida_pero_cifras_cuadran_es_amarillo(self):
+        # caso real 2-nov V: la libreta escribió productos 99 y membresías 100 (= sistema 199); una línea se leyó mal y suma 116
+        lib = libreta([linea(50, "membresia"), linea(50, "membresia"), linea(30, "producto"), linea(21, "producto"), linea(8, "producto"),
+                       linea(27, "producto"), linea(30, "producto")], {"productos": 99, "membresias": 100, "total": 199})
+        r = CC.conciliar(lib, sistema(199, 199))
+        self.assertEqual(r["estado"], "amarillo")
+        self.assertEqual((r["mem_efectivo"], r["mer_efectivo"], r["excedente"]), (100, 99, 0))
+        self.assertEqual(r["observaciones"].count("suman 116"), 1)
+
+    def test_no_cuadra_ni_con_lo_escrito_sigue_rojo(self):
+        lib = libreta([linea(110, "membresia"), linea(30, "producto")], {"productos": 30, "membresias": 110, "total": 140})
+        self.assertEqual(CC.conciliar(lib, sistema(200, 200))["estado"], "rojo")
+
     def test_escrito_distinto_a_la_suma_avisa(self):
         r = CC.conciliar(libreta([linea(110, "membresia")], {"productos": None, "membresias": 120, "total": 120}), sistema(110, 110))
         self.assertEqual(r["estado"], "amarillo")
@@ -104,6 +117,13 @@ class Contrato(unittest.TestCase):
         _, err = CO.validar(crudo_ok(), ["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
         self.assertTrue(any("sin clasificar" in e for e in err))
         self.assertTrue(CO.validar([], [])[1])
+
+    def test_dudas_se_acotan(self):
+        c = crudo_ok()
+        c["dudas"] = ["x" * 500] + [f"duda {i}" for i in range(10)]
+        lec, err = CO.validar(c, ["a.jpg", "b.jpg", "c.jpg"])
+        self.assertEqual(len(lec["dudas"]), CO.MAX_DUDAS)
+        self.assertLessEqual(len(lec["dudas"][0]), CO.MAX_DUDA_CARACTERES)
 
     def test_extraer_json(self):
         self.assertEqual(CO.extraer_json('Claro:\n```json\n{"a": 1}\n```'), {"a": 1})
@@ -274,6 +294,10 @@ class Comparacion(unittest.TestCase):
         filas, resumen, faltan = M.comparar(res, ref)
         self.assertEqual(resumen["coincide"], 1)
         self.assertEqual(faltan, [("2026-11-03", "V")])
+        corrido = dict(reg, fecha="2026-11-02")                                  # mismas cifras, un día ANTES que lo capturado
+        filas, resumen, faltan = M.comparar([{"reporte": 2, "cierres": [{"estado_final": "verde", "registro": corrido}]}], ref)
+        self.assertTrue(filas[0]["estado"].startswith("fecha distinta"), filas[0]["estado"])
+        self.assertNotIn(("2026-11-03", "M"), faltan)
         res[0]["cierres"][0]["registro"] = dict(reg, mem_efectivo=500)
         filas, resumen, _ = M.comparar(res, ref)
         self.assertEqual(filas[0]["diferencias"], {"mem_efectivo": -50})

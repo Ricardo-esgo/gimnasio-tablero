@@ -53,7 +53,13 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=()):
                 membresias = total
             mercancias = total - membresias
             dif = total - (ml + pl)
-            if abs(dif) > TOL:
+            productos_escritos = _num(escrito.get("productos"))
+            if abs(dif) > TOL and productos_escritos is not None and abs(total - ml - productos_escritos) <= TOL:
+                # Las cifras cuadran (membresías de la libreta + productos que ella misma escribió = total del sistema): lo que no
+                # coincide son las líneas de productos, casi siempre una letra mal leída. El dinero está bien; solo hay que revisar la lectura.
+                amarillo.append(f"Las líneas de productos de la libreta suman {_m(pl)} pero ella escribió {_m(productos_escritos)}, que sí cuadra con el sistema; "
+                                f"revisa si se leyó mal alguna línea (el reparto electrónico/efectivo de productos puede variar).")
+            elif abs(dif) > TOL:
                 rojo.append(f"La libreta suma {_m(ml + pl)} (membresías {_m(ml)} + productos {_m(pl)}) y el sistema marca {_m(total)}: "
                             f"diferencia de {_m(dif)}; se registró el sistema y la diferencia quedó en mercancías.")
         else:
@@ -66,7 +72,7 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=()):
     if libreta is not None:
         for clave, suma, nombre in (("membresias", ml, "membresías"), ("productos", pl, "productos"), ("total", ml + pl, "total")):
             valor = _num(escrito.get(clave))
-            if valor is not None and abs(valor - suma) > TOL:
+            if valor is not None and abs(valor - suma) > TOL and not (clave == "productos" and any("productos de la libreta suman" in a for a in amarillo)):
                 amarillo.append(f"La libreta escribió {nombre} {_m(valor)} pero sus líneas suman {_m(suma)}.")
 
     # --- electrónico

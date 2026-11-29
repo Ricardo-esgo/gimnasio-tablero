@@ -5,6 +5,8 @@ eso lo hace el código fijo (conciliar.py, lector_tg/fechas.py)."""
 import json
 import re
 
+MAX_DUDAS = 5
+MAX_DUDA_CARACTERES = 240
 CATEGORIAS = ("membresia", "producto")
 TIPOS_FOTO = ("libreta", "sistema", "comprobante", "gasto", "otra")
 
@@ -31,6 +33,11 @@ Tipos de foto:
 Fechas: escribe AAAA-MM-DD solo si la fecha se ve en la foto (libreta o reloj de Windows; el año suele ser 2026); si no, null.
 Montos: números sin $ ni comas. Los mensajes de texto del reporte te llegan abajo: si corrigen una cifra ("es 484") anótalo en "dudas".
 
+"dudas": solo lo que de verdad puede cambiar una cifra del cierre (una cifra ilegible o tachada, una foto cortada, algo que contradice a otra foto o
+a un mensaje). Máximo 5, cada una en UNA frase corta (menos de 160 caracteres) que diga qué foto y qué renglón. NO escribas: descripciones de lo que
+sí se ve bien, el nombre de quien hace el cierre, el fondo de 600, notas al margen sin importancia, ni comparaciones o sumas entre libreta y sistema
+(eso lo calcula el código). Si todo se lee bien, deja la lista vacía.
+
 Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma exacta:
 {
   "fotos": [{"foto": "archivo.jpg", "tipo": "libreta|sistema|comprobante|gasto|otra", "duplicada_de": null, "problemas": "texto o vacío"}],
@@ -45,6 +52,11 @@ Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma e
   "dudas": ["todo lo que no se lee, está cortado o contradice a otra foto o mensaje"]
 }
 Una libreta y un sistema por cada foto de ese tipo que no sea duplicada. Si no hay de un tipo, deja su lista vacía."""
+
+
+def _corto(texto):
+    texto = " ".join(str(texto).split())
+    return texto if len(texto) <= MAX_DUDA_CARACTERES else texto[:MAX_DUDA_CARACTERES - 1].rstrip() + "…"
 
 
 def construir_prompt(fotos, mensajes):
@@ -144,7 +156,7 @@ def validar(crudo, nombres_fotos):
     if errores:
         return None, errores
     return {"fotos": fotos, "libretas": libretas, "sistemas": sistemas, "comprobantes": comprobantes, "gastos": gastos,
-            "dudas": [str(d) for d in crudo.get("dudas") or []]}, []
+            "dudas": [_corto(d) for d in (crudo.get("dudas") or [])[:MAX_DUDAS]]}, []
 
 
 def extraer_json(texto):

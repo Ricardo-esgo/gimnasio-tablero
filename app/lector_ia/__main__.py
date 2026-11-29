@@ -7,6 +7,7 @@ Variables: TG_CHATS, TG_TURNOS_PERSONAL, TG_AMBIENTE, TG_VENTANA_MIN (como el re
 """
 import argparse
 import collections
+import datetime
 import json
 import os
 import sqlite3
@@ -54,6 +55,14 @@ def comparar(resultados, ref):
             llave = (reg["fecha"], reg["turno"])
             esperado = ref.get(llave)
             estado = "sin referencia" if esperado is None else ("repetido" if llave in vistos else "")
+            if esperado is None:
+                # ¿es el mismo cierre con la fecha corrida un día? (el Excel usó el día de envío; la regla nueva, la fecha de las fotos)
+                for dias in (1, -1):
+                    otra = (str(datetime.date.fromisoformat(reg["fecha"]) + datetime.timedelta(days=dias)), reg["turno"])
+                    cand = ref.get(otra)
+                    if cand is not None and otra not in vistos and all(abs(reg[k] - cand[k]) <= 0.5 for k in CIFRAS):
+                        estado, llave = f"fecha distinta ({'+' if dias > 0 else ''}{dias} día en lo capturado)", otra
+                        break
             difs = {k: round(reg[k] - esperado[k], 2) for k in CIFRAS if esperado and abs(reg[k] - esperado[k]) > 0.5}
             if esperado is not None and llave not in vistos:
                 estado = "coincide" if not difs else "difiere"
