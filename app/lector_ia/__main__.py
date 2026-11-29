@@ -72,6 +72,8 @@ def principal(argv=None):
     p.add_argument("--limite", type=int); p.add_argument("--desde"); p.add_argument("--mes", help="AAAA-MM de lo capturado a mano que se compara (por omisión, el del primer reporte)"); p.add_argument("--salida"); p.add_argument("--contra")
     a = p.parse_args(argv)
     carpeta = a.simular
+    if os.environ.get("HOME"):
+        os.makedirs(os.environ["HOME"], exist_ok=True)       # Claude Code guarda ahí su configuración
     con = sqlite3.connect(f"file:{os.path.join(carpeta, 'telegram', 'mensajes.db')}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     al = AL.Almacen(os.path.join(carpeta, "telegram"))

@@ -125,7 +125,10 @@ python -m lector_ia --simular CARPETA --leer guardadas|claude [--limite N] [--de
 ```
 
 No registra nada. `CARPETA` es la que contiene `telegram/mensajes.db` (DB_DIR o la que deja `importar_whatsapp`). Las lecturas se guardan en `CARPETA/lector_ia/lecturas` y se reutilizan (`--leer guardadas`); `--leer claude` usa Claude Code (`claude -p`) con `CLAUDE_CODE_OAUTH_TOKEN`. `--contra` compara cada cierre propuesto con lo capturado a mano en la hoja `Detalle Ingresos`.
-La imagen actual no trae Claude Code: para leer fotos de verdad hace falta una imagen con Node y `claude` (pendiente).
+Leer fotos de verdad requiere la imagen `…-ia` (`app/Dockerfile.ia`: la misma app + Node + Claude Code; se publica con el mismo workflow). Pasos:
+1. Token de tu suscripción (una vez): `docker run -it --rm IMAGEN_IA claude setup-token`; va solo en `CLAUDE_CODE_OAUTH_TOKEN` del compose o del `.env`.
+2. `docker compose --profile ia up -d` (servicio `lector-ia`, sin puertos).
+3. `docker exec lector-ia python -m lector_ia --simular /datos/CARPETA --leer claude --limite 3 --contra /datos/Data_Base.xlsx`
 
 ## Respaldos y Excel
 
