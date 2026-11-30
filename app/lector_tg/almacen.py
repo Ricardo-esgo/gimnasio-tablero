@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS enviados (
     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER,
     responde_a INTEGER, texto TEXT NOT NULL, enviado_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS salida (               -- lo que otros contenedores (la lectura) piden que el bot escriba; solo el receptor tiene el token
+    id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL, texto TEXT NOT NULL,
+    responde_a INTEGER, mencionar TEXT, creado_utc TEXT NOT NULL, enviado_utc TEXT, error TEXT
+);
 CREATE TABLE IF NOT EXISTS chats_vistos (        -- solo la identidad del chat (nada de su contenido), para configurar la lista permitida
     chat_id INTEGER PRIMARY KEY, titulo TEXT, tipo TEXT, visto_utc TEXT NOT NULL, mensajes INTEGER NOT NULL DEFAULT 0
 );
@@ -238,3 +242,17 @@ class Almacen:
     def registrar_envio(self, chat_id, message_id, responde_a, texto):
         self.con.execute("INSERT INTO enviados (chat_id, message_id, responde_a, texto, enviado_utc) VALUES (?,?,?,?,?)",
                          (chat_id, message_id, responde_a, texto, iso(ahora_utc())))
+
+    # ---- cola de salida: la lectura (que no tiene el token) pide, el receptor escribe
+    def encolar_salida(self, alias, texto, responde_a=None, mencionar=None):
+        self.con.execute("INSERT INTO salida (alias, texto, responde_a, mencionar, creado_utc) VALUES (?,?,?,?,?)",
+                         (alias, texto, responde_a, mencionar, iso(ahora_utc())))
+
+    def salidas_pendientes(self, limite=5):
+        return [dict(f) for f in self.con.execute("SELECT * FROM salida WHERE enviado_utc IS NULL AND error IS NULL ORDER BY id LIMIT ?", (limite,))]
+
+    def marcar_salida(self, id_, error=None):
+        if error:
+            self.con.execute("UPDATE salida SET error=? WHERE id=?", (error[:300], id_))
+        else:
+            self.con.execute("UPDATE salida SET enviado_utc=? WHERE id=?", (iso(ahora_utc()), id_))

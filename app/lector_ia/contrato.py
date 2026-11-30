@@ -38,10 +38,12 @@ la tabla de ventas del sistema van en "renglones" como lista de números, uno po
 Fechas: escribe AAAA-MM-DD solo si la fecha se ve en la foto (libreta o reloj de Windows; el año suele ser 2026); si no, null.
 Montos: números sin $ ni comas. Los mensajes de texto del reporte te llegan abajo: si corrigen una cifra ("es 484") anótalo en "dudas".
 
-"dudas": solo lo que de verdad puede cambiar una cifra del cierre (una cifra ilegible o tachada, una foto cortada, algo que contradice a otra foto o
-a un mensaje). Máximo 5, cada una en UNA frase corta (menos de 160 caracteres) que diga qué foto y qué renglón. NO escribas: descripciones de lo que
-sí se ve bien, el nombre de quien hace el cierre, el fondo de 600, notas al margen sin importancia, ni comparaciones o sumas entre libreta y sistema
-(eso lo calcula el código). Si todo se lee bien, deja la lista vacía.
+"dudas": lo que no se leyó con seguridad o contradice a otra foto o mensaje. Máximo 5; cada una es {"texto": "...", "afecta_monto": true|false}: una frase corta
+(menos de 160 caracteres) que diga qué foto y qué renglón. "afecta_monto" es true SOLO si, después de comparar tus lecturas entre sí (libreta, pantalla del
+sistema, mensajes), una cifra del cierre sigue sin poder darse por buena: un número ilegible o tachado de la PANTALLA DEL SISTEMA o del total, una foto cortada
+que esconde cifras, una corrección en un mensaje que no se pudo aplicar. Una letra manuscrita de la libreta difícil de leer pero cuya cifra coincide con otra foto
+es false. NO escribas: descripciones de lo que sí se ve bien, el nombre de quien hace el cierre, el fondo de 600, notas al margen sin importancia, ni comparaciones o
+sumas entre libreta y sistema (eso lo calcula el código). Si todo se lee bien, deja la lista vacía.
 
 Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma exacta:
 {
@@ -55,7 +57,7 @@ Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma e
                 "pago_efectivo": null, "pago_tarjetas": null, "morralla": null, "fondo_caja": null}],
   "comprobantes": [{"foto": "archivo.jpg", "tipo": "spei|terminal|otro", "monto": 0, "fecha": null, "detalle": ""}],
   "gastos": [{"foto": "archivo.jpg", "monto": 0, "concepto": "", "fecha": null}],
-  "dudas": ["todo lo que no se lee, está cortado o contradice a otra foto o mensaje"]
+  "dudas": [{"texto": "lo que no se lee, está cortado o contradice a otra foto o mensaje", "afecta_monto": false}]
 }
 Una libreta y un sistema por cada foto de ese tipo que no sea duplicada. Si no hay de un tipo, deja su lista vacía."""
 
@@ -63,6 +65,13 @@ Una libreta y un sistema por cada foto de ese tipo que no sea duplicada. Si no h
 def _corto(texto):
     texto = " ".join(str(texto).split())
     return texto if len(texto) <= MAX_DUDA_CARACTERES else texto[:MAX_DUDA_CARACTERES - 1].rstrip() + "…"
+
+
+def _duda(d):
+    """Una duda es {"texto", "afecta_monto"}; un texto suelto (lecturas antiguas) no afecta el monto."""
+    if isinstance(d, dict):
+        return {"texto": _corto(d.get("texto") or ""), "afecta_monto": bool(d.get("afecta_monto"))}
+    return {"texto": _corto(d), "afecta_monto": False}
 
 
 def construir_prompt(fotos, mensajes):
@@ -191,7 +200,7 @@ def _validar(crudo, nombres_fotos):
     if errores:
         return None, errores
     return {"fotos": fotos, "libretas": libretas, "sistemas": sistemas, "comprobantes": comprobantes, "gastos": gastos,
-            "dudas": [_corto(d) for d in (crudo.get("dudas") or [])[:MAX_DUDAS]]}, []
+            "dudas": [_duda(d) for d in (crudo.get("dudas") or [])[:MAX_DUDAS]]}, []
 
 
 def extraer_json(texto):

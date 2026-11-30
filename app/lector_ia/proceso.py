@@ -180,7 +180,9 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
     por_foto_l = {l["foto"]: l for l in libretas_l}
     por_foto_s = {s["foto"]: s for s in sistemas_l}
     for c in candidatos:
-        otras = list(c["dudas"]) + av_lib + av_sis + (lectura["dudas"] if len(candidatos) == 1 else [])
+        dudas_ia = lectura["dudas"] if len(candidatos) == 1 else []
+        otras = list(c["dudas"]) + av_lib + av_sis + [d["texto"] for d in dudas_ia if d["afecta_monto"]]
+        solo_notas = [d["texto"] for d in dudas_ia if not d["afecta_monto"]]
         comprobantes = list(lectura["comprobantes"]) if len(candidatos) == 1 else []
         if len(candidatos) > 1 and lectura["comprobantes"]:
             otras.append("El reporte trae varios cierres y comprobantes de pago: los comprobantes no se asignaron a ninguno; revisa el electrónico.")
@@ -188,7 +190,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         for x in sueltos:
             x["usado"] = True
             comprobantes.append({"monto": x["monto"]})
-        cifras = CC.conciliar(por_foto_l.get(c["libreta"]), por_foto_s.get(c["pantalla"]), comprobantes, otras)
+        cifras = CC.conciliar(por_foto_l.get(c["libreta"]), por_foto_s.get(c["pantalla"]), comprobantes, otras, solo_notas)
         if sueltos:
             cifras["observaciones"] = (cifras["observaciones"] + " Comprobantes de pago de otros mensajes sumados a este cierre: "
                                        + ", ".join(f"{x['monto']:,.0f}" for x in sueltos) + ".").strip()
@@ -197,7 +199,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         c["estado_cifras"], c["obs_cifras"] = cifras["estado"], cifras["observaciones"]
     FE.marcar_repetidos(candidatos, existentes)
 
-    autor = grupo["mensajes"][0]["usuario"].split()[0] if grupo["mensajes"] else ""
+    autor = (grupo["mensajes"][0]["usuario"] or "").split()[0] if grupo["mensajes"] and (grupo["mensajes"][0]["usuario"] or "").split() else ""
     for n, c in enumerate(candidatos, 1):
         estado = c["estado"] if c["estado"] == "rechazado" else max(c["estado"], c["estado_cifras"], key=PEOR.get)
         obs = " ".join(x for x in (c["obs_cifras"], c["observaciones"] if c["observaciones"] != c["obs_cifras"] else "") if x)

@@ -138,7 +138,22 @@ class Receptor:
         if lote:
             self.al.guardar_ultimo_update(max(u["update_id"] for u in lote))
         self.reintentar_fotos()
+        self.vaciar_salida()
         return len(lote)
+
+    def vaciar_salida(self, limite=5):
+        """Escribe lo que la lectura pidió (avisos, preguntas) en el chat que corresponda a cada alias. Un fallo no detiene la recepción."""
+        for s in self.al.salidas_pendientes(limite):
+            chat = next((i for i, c in self.chats.items() if c["alias"] == s["alias"]), None)
+            if chat is None:
+                self.al.marcar_salida(s["id"], error=f"no hay un chat con alias «{s['alias']}» en TG_CHATS")
+                continue
+            try:
+                self.enviar(chat, s["texto"], s["responde_a"], s["mencionar"])
+                self.al.marcar_salida(s["id"])
+            except ErrorTelegram as e:
+                log(f"AVISO: no se pudo enviar un mensaje a «{s['alias']}»: {e}")
+                self.al.marcar_salida(s["id"], error=str(e))
 
     def reintentar_fotos(self):
         for m in self.al.fotos_sin_descargar():

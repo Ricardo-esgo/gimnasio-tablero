@@ -9,6 +9,8 @@ import zoneinfo
 from lector_ia import conciliar as CC
 from lector_ia import contrato as CO
 from lector_ia import proceso as PR
+from lector_ia import vivo as VI
+from lector_ia.api_kpis import ApiKpis, ErrorRed
 from lector_ia.ejecutor import ClaudeCLI, ErrorLectura
 from lector_tg import almacen as AL
 from lector_tg import grupos as GR
@@ -86,6 +88,13 @@ class Conciliar(unittest.TestCase):
         lib = libreta([linea(110, "membresia"), linea(30, "producto")], {"productos": 30, "membresias": 110, "total": 140})
         self.assertEqual(CC.conciliar(lib, sistema(200, 200))["estado"], "rojo")
 
+    def test_duda_de_lectura_corroborada_no_cambia_el_semaforo(self):
+        lib = libreta([linea(110, "membresia"), linea(30, "producto")], {"productos": 30, "membresias": 110, "total": 140})
+        r = CC.conciliar(lib, sistema(140, 140), (), (), ["La letra del renglón 2 es difícil"])
+        self.assertEqual(r["estado"], "verde")
+        self.assertIn("La letra del renglón 2", r["observaciones"])
+        self.assertEqual(CC.conciliar(lib, sistema(140, 140), (), ["Total del sistema ilegible"])["estado"], "amarillo")
+
     def test_escrito_distinto_a_la_suma_avisa(self):
         r = CC.conciliar(libreta([linea(110, "membresia")], {"productos": None, "membresias": 120, "total": 120}), sistema(110, 110))
         self.assertEqual(r["estado"], "amarillo")
@@ -96,7 +105,7 @@ def crudo_ok():
             "libretas": [{"foto": "a.jpg", "fecha": "2026-11-03", "fondo": 600, "lineas": [{"monto": "$110", "detalle": "Juan", "categoria": "membresia"},
                                                                                              {"monto": -15, "categoria": "producto", "electronico": True, "marca": "transf"}]}],
             "sistemas": [{"foto": "b.jpg", "total": "125", "morralla": 110}, {"foto": "c.jpg", "total": 125}],
-            "comprobantes": [], "gastos": [], "dudas": ["borroso"]}
+            "comprobantes": [], "gastos": [], "dudas": ["borroso", {"texto": "total ilegible", "afecta_monto": True}]}
 
 
 class Contrato(unittest.TestCase):
@@ -135,7 +144,11 @@ class Contrato(unittest.TestCase):
         c["dudas"] = ["x" * 500] + [f"duda {i}" for i in range(10)]
         lec, err = CO.validar(c, ["a.jpg", "b.jpg", "c.jpg"])
         self.assertEqual(len(lec["dudas"]), CO.MAX_DUDAS)
-        self.assertLessEqual(len(lec["dudas"][0]), CO.MAX_DUDA_CARACTERES)
+        self.assertLessEqual(len(lec["dudas"][0]["texto"]), CO.MAX_DUDA_CARACTERES)
+
+    def test_duda_suelta_no_afecta_y_la_marcada_si(self):
+        lec, _ = CO.validar(crudo_ok(), ["a.jpg", "b.jpg", "c.jpg"])
+        self.assertEqual([(d["texto"], d["afecta_monto"]) for d in lec["dudas"]], [("borroso", False), ("total ilegible", True)])
 
     def test_extraer_json(self):
         self.assertEqual(CO.extraer_json('Claro:\n```json\n{"a": 1}\n```'), {"a": 1})
@@ -403,6 +416,209 @@ class Comparacion(unittest.TestCase):
         res[0]["cierres"][0]["registro"] = dict(reg, mem_efectivo=500)
         filas, resumen, _ = M.comparar(res, ref)
         self.assertEqual(filas[0]["diferencias"], {"mem_efectivo": -50})
+
+
+class ApiFalsa:
+    def __init__(self, *respuestas):
+        self.respuestas, self.llamadas = list(respuestas), []
+
+    def agregar(self, tabla, registros):
+        self.llamadas.append((tabla, registros))
+        r = self.respuestas.pop(0) if self.respuestas else (200, {"resumen": "ok"})
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+class EjecutorQueFalla:
+    def __init__(self):
+        self.llamadas = 0
+
+    def leer(self, fotos, mensajes):
+        self.llamadas += 1
+        raise ErrorLectura("Claude no respondió")
+
+
+class VivoPruebas(unittest.TestCase):
+    CHATS = {-1: {"alias": "cierres", "tipos": ["cierre"]}, -2: {"alias": "operaciones", "tipos": ["gasto"]}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.al = AL.Almacen(self.tmp.name)
+        self.cache = os.path.join(self.tmp.name, "lecturas")
+        self.reglas = GR.Reglas(ZONA, personal={"jeremy": "M"})
+        self.t0 = datetime.datetime(2026, 11, 4, 4, 10, tzinfo=datetime.timezone.utc)
+        self.ahora = self.t0 + datetime.timedelta(minutes=20)
+        self.msg(1, "04:10:00", "l.jpg")
+        self.msg(2, "04:10:20", "s.jpg")
+
+    def msg(self, n, hora, foto=None, chat=-1, texto="", usuario="Jeremy Pérez"):
+        ruta = None
+        if foto:
+            ruta = os.path.join("fotos", foto)
+            with open(os.path.join(self.al.raiz_fotos, foto), "wb") as f:
+                f.write(b"x")
+        self.al.guardar_nuevo({"chat_id": chat, "message_id": n, "grupo": self.CHATS[chat]["alias"], "update_id": n, "enviado_utc": f"2026-11-04T{hora}Z",
+                               "enviado_local": "2026-11-03 22:10", "usuario_id": 7, "usuario": usuario, "username": None, "texto": texto,
+                               "adjunto": "photo" if foto else None, "file_id": "f%d" % n if foto else None, "foto": ruta, "foto_error": None})
+        self.al.con.execute("UPDATE mensajes SET recibido_utc=enviado_utc WHERE chat_id=? AND message_id=?", (chat, n))
+
+    def vivo(self, ejecutor, modo="sombra", api=None):
+        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor, self.cache, modo, api, reloj=lambda: self.ahora)
+
+    def pendientes(self):
+        return self.al.con.execute("SELECT COUNT(*) FROM mensajes WHERE procesado=0").fetchone()[0]
+
+    def test_no_lee_mientras_pueden_llegar_mas_mensajes(self):
+        self.ahora = self.t0 + datetime.timedelta(minutes=2)
+        ej = LecturaFalsa(lectura_r03("2026-11-03"))
+        self.assertEqual(self.vivo(ej).ciclo(), 0)
+        self.assertEqual(ej.llamadas, 0)
+
+    def test_sombra_guarda_lo_que_registraria_y_no_toca_la_api(self):
+        ej = LecturaFalsa(lectura_r03("2026-11-03"))
+        v = self.vivo(ej)
+        self.assertEqual(v.ciclo(), 1)
+        with open(v.sombra, encoding="utf-8") as f:
+            filas = [json.loads(x) for x in f]
+        self.assertEqual(len(filas), 1)
+        reg = filas[0]["registros"][0]
+        self.assertEqual((reg["fecha"], reg["turno"], reg["estado"]), ("2026-11-03", "M", "rojo"))
+        self.assertEqual(self.pendientes(), 0)
+        self.assertEqual(v.ciclo(), 0)                              # ya procesado: no se vuelve a leer ni a anotar
+        self.assertEqual(ej.llamadas, 1)
+
+    def test_real_manda_el_lote_a_la_api_sin_la_llave_tabla(self):
+        api = ApiFalsa((200, {"resumen": "1 agregado"}))
+        self.vivo(LecturaFalsa(lectura_r03("2026-11-03")), "real", api).ciclo()
+        self.assertEqual(len(api.llamadas), 1)
+        tabla, registros = api.llamadas[0]
+        self.assertEqual(tabla, "ingresos")
+        self.assertNotIn("tabla", registros[0])
+        self.assertTrue(registros[0]["id_origen"].startswith("tg:"))
+        self.assertEqual(self.pendientes(), 0)
+
+    def test_modo_real_sin_api_es_error(self):
+        with self.assertRaises(ValueError):
+            self.vivo(None, "real", None)
+
+    def test_api_caida_deja_el_reporte_pendiente_y_reintenta_despues(self):
+        api = ApiFalsa(ErrorRed("sin red"), (200, {"resumen": "ok"}))
+        ej = LecturaFalsa(lectura_r03("2026-11-03"))
+        v = self.vivo(ej, "real", api)
+        v.ciclo()
+        self.assertEqual(self.pendientes(), 2)
+        v.ciclo()                                                   # todavía no toca el reintento (60 s)
+        self.assertEqual(len(api.llamadas), 1)
+        self.ahora += datetime.timedelta(seconds=61)
+        v.ciclo()
+        self.assertEqual((len(api.llamadas), self.pendientes()), (2, 0))
+        self.assertEqual(ej.llamadas, 1)                            # la lectura quedó guardada: no se paga otra vez a Claude
+
+    def test_tres_fallos_de_lectura_avisan_a_operaciones_y_dejan_el_error(self):
+        ej = EjecutorQueFalla()
+        v = self.vivo(ej)
+        for espera in (0, 61, 301, 901):
+            self.ahora += datetime.timedelta(seconds=espera)
+            v.ciclo()
+        self.assertEqual(ej.llamadas, 4)
+        self.assertEqual(self.pendientes(), 2)                      # sigue pendiente: las fotos se conservan y el aviso de pendientes lo recuerda
+        self.assertIn("Claude no respondió", self.al.mensaje(-1, 1)["error_lectura"])
+        salidas = self.al.salidas_pendientes()
+        self.assertEqual(len(salidas), 1)
+        self.assertEqual(salidas[0]["alias"], "operaciones")
+        self.ahora += datetime.timedelta(days=1)
+        v.ciclo()
+        self.assertEqual(ej.llamadas, 4)                            # ya no insiste solo
+        self.assertEqual(len(self.al.salidas_pendientes()), 1)
+
+    def test_repetido_en_el_tablero_no_es_error(self):
+        api = ApiFalsa((409, {"error": "ya existe un cierre"}))
+        self.vivo(LecturaFalsa(lectura_r03("2026-11-03")), "real", api).ciclo()
+        self.assertEqual(self.pendientes(), 0)
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+    def test_error_de_validacion_de_la_api_avisa(self):
+        api = ApiFalsa((422, {"error": "fecha inválida"}))
+        self.vivo(LecturaFalsa(lectura_r03("2026-11-03")), "real", api).ciclo()
+        self.assertEqual(self.pendientes(), 2)
+        self.assertIn("fecha inválida", self.al.salidas_pendientes()[0]["texto"])
+
+    def test_comprobantes_de_otro_mensaje_se_guardan_y_se_suman_al_cierre(self):
+        compr = {"fotos": [{"foto": "p.jpg", "tipo": "comprobante"}], "libretas": [], "sistemas": [], "gastos": [], "dudas": [],
+                 "comprobantes": [{"foto": "p.jpg", "tipo": "spei", "monto": 110.0, "fecha": None, "detalle": ""}]}
+        lec_p, err = CO.validar(compr, ["p.jpg"])
+        self.assertFalse(err)
+        self.al.marcar_procesados(self.al.con.execute("SELECT * FROM mensajes").fetchall())     # el cierre se atiende después
+        self.al.con.execute("UPDATE mensajes SET procesado=0")
+        self.msg(3, "04:00:00", "p.jpg")                                                         # 22:00 del 3-nov: turno V
+        self.al.con.execute("UPDATE mensajes SET enviado_utc='2026-11-04T03:00:00Z', recibido_utc='2026-11-04T03:00:00Z' WHERE message_id=3")
+        v = self.vivo(LecturaFalsa(lec_p))
+        self.al.con.execute("UPDATE mensajes SET procesado=1 WHERE message_id IN (1,2)")
+        v.ciclo()
+        bolsa = json.loads(self.al.estado_valor("ia_bolsa"))
+        self.assertEqual([(b["monto"], b["fecha"], b["turno"]) for b in bolsa], [(110.0, "2026-11-03", "V")])
+        self.assertEqual(self.pendientes(), 0)
+
+    def test_chat_que_no_es_de_cierres_se_ignora_sin_gastar_lectura(self):
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        self.msg(9, "04:00:00", "g.jpg", chat=-2)
+        ej = LecturaFalsa(lectura_r03())
+        self.vivo(ej).ciclo()
+        self.assertEqual(ej.llamadas, 0)
+        self.assertEqual(self.pendientes(), 0)
+
+    def test_charla_sin_fotos_se_marca_sin_leer(self):
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        self.msg(5, "03:00:00", texto="buenas noches")
+        ej = LecturaFalsa(lectura_r03())
+        self.vivo(ej).ciclo()
+        self.assertEqual((ej.llamadas, self.pendientes()), (0, 0))
+
+    def test_mensaje_tardio_de_un_reporte_ya_atendido_se_atiende_solo(self):
+        v = self.vivo(LecturaFalsa(lectura_r03("2026-11-03")))
+        v.ciclo()
+        self.msg(7, "04:12:00", texto="Se me olvidó una nota")
+        self.ahora += datetime.timedelta(minutes=20)
+        self.assertEqual(v.ciclo(), 1)
+        self.assertEqual(self.pendientes(), 0)
+
+    def test_un_reporte_que_truena_no_detiene_a_los_demas(self):
+        class Truena:
+            def leer(self, fotos, mensajes):
+                raise RuntimeError("boom")
+        v = self.vivo(Truena())
+        v.ciclo()                                                   # error de lectura: reintento, no excepción
+        self.assertEqual(self.pendientes(), 2)
+
+    def test_foto_sin_descargar_espera(self):
+        self.al.con.execute("UPDATE mensajes SET foto=NULL WHERE message_id=2")
+        ej = LecturaFalsa(lectura_r03())
+        self.assertEqual(self.vivo(ej).ciclo(), 0)
+
+    def test_salida_la_manda_el_receptor(self):
+        from lector_tg import receptor as RE
+        enviados = []
+
+        class R(RE.Receptor):
+            def __init__(self, al, chats):
+                self.al, self.chats = al, chats
+
+            def enviar(self, chat, texto, responder_a=None, mencionar=None):
+                enviados.append((chat, texto))
+
+        self.al.encolar_salida("operaciones", "hola")
+        self.al.encolar_salida("no_existe", "x")
+        R(self.al, self.CHATS).vaciar_salida()
+        self.assertEqual(enviados, [(-2, "hola")])
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+
+class ApiKpisPruebas(unittest.TestCase):
+    def test_sin_servidor_es_error_de_red(self):
+        with self.assertRaises(ErrorRed):
+            ApiKpis("http://127.0.0.1:9", "t", tiempo_espera=1).agregar("ingresos", [])
 
 
 if __name__ == "__main__":

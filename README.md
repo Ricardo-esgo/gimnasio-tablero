@@ -130,6 +130,15 @@ Leer fotos de verdad requiere la imagen `…-ia` (`app/Dockerfile.ia`: la misma 
 2. `docker compose --profile ia up -d` (servicio `lector-ia`, sin puertos).
 3. `docker exec lector-ia python -m lector_ia --simular /datos/CARPETA --leer claude --limite 3 --contra /datos/Data_Base.xlsx`
 
+### En vivo (`python -m lector_ia --vivo`, es lo que corre el servicio `lector-ia`)
+
+Toma los reportes que `lector-telegram` va guardando y, cuando pasan 5 min sin mensajes nuevos de ese reporte y sus fotos ya están descargadas, los lee con Claude, hace las cuentas y los registra.
+- `IA_MODO=sombra` (por omisión): no toca el tablero; cada cierre que registraría se agrega a `lector_ia/sombra.jsonl` y se escribe en el registro (`docker logs lector-ia`). Sirve para compararlo con tu captura manual.
+- `IA_MODO=real`: lo manda por la API (`API_URL`, `API_TOKEN` = la clave de escritura). Un repetido (409) no es error; si el tablero está apagado se reintenta.
+- Si Claude falla se reintenta a 1, 5 y 15 min; si sigue fallando se avisa en el chat `operaciones` (la lectura no tiene el token del bot: pide el aviso por una cola y `lector-telegram` lo escribe) y el reporte queda pendiente con sus fotos.
+- Los avisos de pago de un mensaje aparte se guardan unos días y se suman al cierre de su fecha y turno.
+- Mensajes de chats que no son de cierres (gastos, por ahora) se marcan como atendidos sin leerlos: los gastos son una etapa posterior.
+
 ## Respaldos y Excel
 
 - Al arrancar y cada `RESPALDO_HORAS` (24) horas se guardan en `respaldos/` (dentro de tu carpeta de datos) una copia consistente `kpis-FECHA.db`

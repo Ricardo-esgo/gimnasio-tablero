@@ -15,7 +15,8 @@ Cifras del cierre: mem_efectivo, mem_electronico, mer_efectivo, mer_electronico,
      como «N transferencias». Lo que exceda las marcas va a mercancías si es menor a una visita ($50) y a membresías si no, con aviso.
   4. Excedente = declarado − (total − electrónico), faltante en negativo. Se explica sin ser excedente con un gasto del fondo anotado en
      la libreta (600 − 30 agua). Un faltante/sobrante anotado por escrito («Jeremy faltó $120») se registra como tal, con aviso.
-  5. Estado: verde = todo cuadra · amarillo = el ingreso cuadra pero hay algo por verificar · rojo = no cuadra o falta una foto.
+  5. Estado: verde = todo cuadra (las dudas de lectura que otra foto corrobora solo se anotan) · amarillo = el ingreso cuadra pero hay algo por
+     verificar · rojo = no cuadra o falta una foto.
 """
 
 import itertools
@@ -88,10 +89,12 @@ def clasificar_renglones(renglones, lineas):
     return mem, pro, sueltos
 
 
-def conciliar(libreta, sistema, comprobantes=(), dudas=()):
+def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
     """-> {mem_efectivo, mem_electronico, mer_efectivo, mer_electronico, excedente, estado, observaciones}"""
-    rojo, amarillo, notas = [], [], []
-    amarillo += list(dudas)
+    rojo, amarillo = [], []
+    notas = []
+    amarillo += list(dudas)               # dudas que impiden dar una cifra por buena
+    notas += list(notas_lectura)          # dudas de lectura que las demás fotos ya corroboran: solo se anotan
 
     lineas = libreta["lineas"] if libreta else []
     ml, pl = _suma(lineas, "membresia"), _suma(lineas, "producto")

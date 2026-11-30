@@ -76,10 +76,16 @@ def comparar(resultados, ref):
 
 def principal(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--simular", required=True, metavar="CARPETA")
+    p.add_argument("--simular", metavar="CARPETA")
+    p.add_argument("--vivo", action="store_true", help="lee los reportes que llegan por Telegram (ver lector_ia/vivo.py)")
     p.add_argument("--leer", choices=("claude", "guardadas"), default="guardadas")
     p.add_argument("--limite", type=int); p.add_argument("--desde"); p.add_argument("--mes", help="AAAA-MM de lo capturado a mano que se compara (por omisión, el del primer reporte)"); p.add_argument("--salida"); p.add_argument("--contra")
     a = p.parse_args(argv)
+    if a.vivo:
+        from . import vivo
+        return vivo.correr()
+    if not a.simular:
+        p.error("indica --simular CARPETA o --vivo")
     carpeta = a.simular
     if os.environ.get("HOME"):
         os.makedirs(os.environ["HOME"], exist_ok=True)       # Claude Code guarda ahí su configuración

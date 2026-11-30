@@ -73,11 +73,16 @@ services:
     container_name: lector-ia
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
+    command: ["python", "-m", "lector_ia", "--vivo"]
     environment:
       DB_DIR: /datos
       HOME: /datos/lector_ia/home                       # Claude Code guarda ahí su configuración
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       IA_MODELO: ${IA_MODELO:-}
+      IA_MODO: ${IA_MODO:-sombra}                        # sombra = lee y calcula sin tocar el tablero; real = registra por la API
+      IA_INTERVALO_SEG: ${IA_INTERVALO_SEG:-20}
+      API_URL: http://tablero:8080
+      API_TOKEN: ${API_TOKEN_ESCRITURA:-}
       TG_CHATS: ${TG_CHATS:-}
       TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}
       TG_AMBIENTE: ${TG_AMBIENTE:-}
