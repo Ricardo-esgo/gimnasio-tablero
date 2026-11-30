@@ -137,6 +137,8 @@ Toma los reportes que `lector-telegram` va guardando y, cuando pasan 5 min sin m
 - `IA_MODO=real`: lo manda por la API (`API_URL`, `API_TOKEN` = la clave de escritura). Un repetido (409) no es error; si el tablero está apagado se reintenta.
 - Si Claude falla se reintenta a 1, 5 y 15 min; si sigue fallando se avisa en el chat `operaciones` (la lectura no tiene el token del bot: pide el aviso por una cola y `lector-telegram` lo escribe) y el reporte queda pendiente con sus fotos.
 - Los avisos de pago de un mensaje aparte se guardan unos días y se suman al cierre de su fecha y turno.
+- **Turno de cada cierre, por niveles:** (1) el nombre escrito arriba de la libreta, junto al fondo (Jeremy = M, Rodolfo = V; tolera «jeremmy», «Jeremy Ruiz»; con dos nombres, el que está arriba de los datos); si no hay o no se reconoce, (2) QA: marca «J »/«R » o quien lo manda; producción: quien lo manda (Telegram); y (3) la hora de llegada (QA: minutos 40 a 50 = V; producción: 21:30 a 23:30 = V, lo demás M). Si el turno sale de la hora, o contradice a quien lo mandó, el cierre queda en amarillo con la nota.
+- **Recordatorios** (`IA_RECORDATORIOS`, «no» los apaga): si falta el cierre del día, el bot escribe en el grupo de cierres. M: lunes a viernes 15:30 y 16:00, sábado 14:30 y 15:00. V: lunes a sábado 23:00 y 23:30. Domingo no. El primero usa una de 20 frases amables y el segundo una de 20 firmes (al azar, sin repetir las últimas 12). No avisa si el cierre ya llegó, si sus fotos se están leyendo o si ya está capturado en el tablero.
 - Mensajes de chats que no son de cierres (gastos, por ahora) se marcan como atendidos sin leerlos: los gastos son una etapa posterior.
 
 ## Respaldos y Excel

@@ -15,6 +15,7 @@ from lector_tg import almacen as AL
 from lector_tg import grupos as GR
 
 from . import proceso as PR
+from . import recordatorios as RE
 from .api_kpis import ApiKpis, ErrorRed
 
 REINTENTOS = (60, 300, 900)            # segundos de espera tras el 1.º, 2.º y 3.º intento fallido de leer un reporte
@@ -28,9 +29,11 @@ def log(msg):
 
 class Vivo:
     def __init__(self, almacen, chats, reglas, ejecutor, cache, modo="sombra", api=None, carpeta_sombra=None,
-                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc):
+                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None):
         self.al, self.chats, self.reglas, self.ejecutor, self.cache = almacen, chats, reglas, ejecutor, cache
         self.modo, self.api, self.margen, self.alias_alertas, self.reloj = modo, api, margen_seg, alias_alertas, reloj
+        alias_cierres = next((c["alias"] for c in chats.values() if "cierre" in c["tipos"]), None)
+        self.recordatorios = RE.Recordatorios(almacen, reglas.zona, alias_cierres, reglas.personal, rng) if recordar and alias_cierres else None
         self.sombra = os.path.join(carpeta_sombra or os.path.dirname(cache), "sombra.jsonl")
         if modo == "real" and api is None:
             raise ValueError("El modo real necesita la API del tablero (API_URL y API_TOKEN).")
@@ -119,9 +122,38 @@ class Vivo:
         if resultado.startswith("error:"):
             return self._fallo(clave, info, g, ms, ahora, resultado[6:], definitivo=True)
         self._guardar_bolsa(bolsa)                                        # con las marcas de «usado»
+        self._anotar_cierres(r["cierres"])
         self.al.marcar_procesados(ms)
         return resultado
 
+    # ---------- recordatorios del cierre que falta
+    def _anotar_cierres(self, cierres):
+        """Recuerda qué (fecha, turno) ya llegaron, aunque el tablero los haya rechazado por repetidos."""
+        hoy = self.reloj().date()
+        vistos = [x for x in self._estado("ia_cierres", []) if x.split("|")[0] >= str(hoy - datetime.timedelta(days=14))]
+        vistos += [f"{c['registro']['fecha']}|{c['registro']['turno']}" for c in cierres]
+        self._guardar("ia_cierres", sorted(set(vistos)))
+
+    def _cierre_recibido(self, fecha, turno):
+        if f"{fecha}|{turno}" in self._estado("ia_cierres", []):
+            return True
+        inicio = datetime.datetime.combine(datetime.date.fromisoformat(fecha), datetime.time(0), self.reglas.zona).astimezone(datetime.timezone.utc)
+        for chat_id, c in self.chats.items():                              # fotos de hoy que todavía se están leyendo o reintentando
+            if "cierre" in c["tipos"] and self.al.con.execute("SELECT 1 FROM mensajes WHERE chat_id=? AND procesado=0 AND adjunto='photo' AND enviado_utc>=?",
+                                                              (chat_id, AL.iso(inicio))).fetchone():
+                return True
+        if self.api is not None:                                           # lo capturado a mano o por la API también cuenta
+            try:
+                return any(f["fecha"] == fecha and f["turno"] == turno for f in self.api.consultar("ingresos", fecha[:7]))
+            except ErrorRed:
+                return True                                                # sin saber, mejor no regañar
+        return False
+
+    def recordar(self):
+        if self.recordatorios:
+            self.recordatorios.revisar(self.reloj(), self._cierre_recibido, log)
+
+    # ---------- fallos
     def _fallo(self, clave, info, g, ms, ahora, motivo, definitivo=False):
         info["n"] += 1
         if definitivo or info["n"] > len(REINTENTOS):
@@ -187,6 +219,10 @@ class Vivo:
                 log(f"ERROR inesperado con el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
                 self.avisar(f"Error inesperado al leer el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
                 self.al.marcar_procesados(g["mensajes"])
+        try:
+            self.recordar()
+        except Exception as e:
+            log(f"ERROR en los recordatorios: {type(e).__name__}: {e}")
         return hechos
 
 
@@ -207,10 +243,11 @@ def correr(entorno=os.environ, parar=lambda: False):
         os.makedirs(os.environ["HOME"], exist_ok=True)
     cache = os.path.join(entorno.get("DB_DIR", "/datos"), "lector_ia", "lecturas")
     ejecutor = ClaudeCLI(entorno.get("IA_EJECUTABLE", "claude"), entorno.get("IA_MODELO") or None)
-    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones")
+    recordar = (entorno.get("IA_RECORDATORIOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
+    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar)
     intervalo = float(entorno.get("IA_INTERVALO_SEG") or 20)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
-        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Un reporte se lee cuando pasan {reglas.ventana_seg / 60:g} min sin mensajes nuevos.")
+        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Un reporte se lee cuando pasan {reglas.ventana_seg / 60:g} min sin mensajes nuevos.")
     while not parar():
         try:
             vivo.ciclo()

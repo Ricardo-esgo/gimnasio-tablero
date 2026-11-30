@@ -35,6 +35,11 @@ copia ESE monto en "electronico_escrito" (solo el monto de lo electrónico, no e
 «sobran 20»), ponlo en "ajuste_efectivo" como {"monto": 120, "tipo": "faltante"} (o "sobrante"). Si no hay, deja ambos en null. Los renglones de
 la tabla de ventas del sistema van en "renglones" como lista de números, uno por renglón y tal cual aparecen (columna Total).
 
+Nombre de la libreta: en la parte de arriba de la hoja, junto al fondo (600), suele estar escrito el nombre de quien hizo el cierre («Jeremy 600», «Rodolfo 600»).
+Copia en "nombre_arriba" ese nombre tal cual lo escribieron. A veces aparecen dos nombres en la hoja (uno de un turno anterior o de otra parte de la hoja): en
+"nombre_arriba" va SOLO el que está arriba de los datos del cierre (el más cercano por encima de la primera línea de ventas); el otro va en "otros_nombres".
+Si no hay ningún nombre, deja null.
+
 Fechas: escribe AAAA-MM-DD solo si la fecha se ve en la foto (libreta o reloj de Windows; el año suele ser 2026); si no, null.
 Montos: números sin $ ni comas. Los mensajes de texto del reporte te llegan abajo: si corrigen una cifra ("es 484") anótalo en "dudas".
 
@@ -51,7 +56,7 @@ Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma e
   "libretas": [{"foto": "archivo.jpg", "fecha": null, "fondo": 600,
                 "lineas": [{"monto": 110, "detalle": "Juan Cárdenas", "categoria": "membresia|producto", "electronico": false, "marca": ""}],
                 "escrito": {"productos": null, "membresias": null, "total": null},
-                "electronico_escrito": null, "ajuste_efectivo": null,
+                "electronico_escrito": null, "ajuste_efectivo": null, "nombre_arriba": null, "otros_nombres": [],
                 "gastos_fondo": [{"monto": 15, "concepto": "agua"}], "adeudos": [{"monto": 110, "detalle": "debe Elizabeth"}]}],
   "sistemas": [{"foto": "archivo.jpg", "fecha": null, "no_ventas": null, "renglones": [], "total": null, "pago_transfer": null,
                 "pago_efectivo": null, "pago_tarjetas": null, "morralla": null, "fondo_caja": null}],
@@ -174,6 +179,8 @@ def _validar(crudo, nombres_fotos):
                          "escrito": {k: _num(esc.get(k), f"libretas[{i}].escrito.{k}", errores) for k in ("productos", "membresias", "total")},
                          "electronico_escrito": _num(l.get("electronico_escrito"), f"libretas[{i}].electronico_escrito", errores),
                          "ajuste_efectivo": _ajuste(l.get("ajuste_efectivo"), f"libretas[{i}].ajuste_efectivo", errores),
+                         "nombre_arriba": (str(l.get("nombre_arriba")).strip()[:40] or None) if l.get("nombre_arriba") else None,
+                         "otros_nombres": [str(x).strip()[:40] for x in (l.get("otros_nombres") or []) if isinstance(x, str) and x.strip()][:4],
                          "gastos_fondo": [{"monto": abs(_num(g.get("monto"), f"libretas[{i}].gastos_fondo", errores, True) or 0), "concepto": g.get("concepto") or ""}
                                           for g in l.get("gastos_fondo") or []],
                          "adeudos": [{"monto": _num(a.get("monto"), f"libretas[{i}].adeudos", errores), "detalle": a.get("detalle") or ""}

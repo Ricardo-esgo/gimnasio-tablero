@@ -4,11 +4,16 @@ Un REPORTE es una racha de mensajes (fotos, textos, respuestas) donde ninguno ll
 al reporte de su mensaje original y no alarga el plazo. Un reporte nuevo empieza cuando pasan más de 5 minutos, o cuando aparece una marca
 de otra persona. La marca es un mensaje (o pie de foto) que empieza con «J » o «R ».
 
-Turno (solo M o V):
-  QA          marca J -> M, marca R -> V; si no hay marca: persona; si no: hora (minutos 40 a 50 de cada hora = V).
-  Producción  la persona que lo manda (TG_TURNOS_PERSONAL, p. ej. Jeremy=M;Rodolfo=V); si no: hora (21:30 a 23:30 = V).
+Turno (solo M o V), por niveles; el primero que se pueda definir manda:
+  1. (QA y producción) el NOMBRE escrito arriba de la libreta, junto al fondo («Jeremy 600» = M, «Rodolfo 600» = V; con dos nombres, el de arriba).
+     Se aplica a cada cierre con su propia libreta (`Reglas.turno_libreta`, la usa lector_ia/proceso.py); las reglas siguientes son su respaldo:
+  2. QA          marca J -> M, marca R -> V; si no hay marca: persona (nombre parecido a Jeremy o Rodolfo); si no, 3.
+     Producción  la persona que lo manda (TG_TURNOS_PERSONAL; tolera «Jeremy Ruiz», «jeremmy»); si no, 3.
+  3. QA          minutos 40 a 50 de la hora de llegada = V, el resto M.
+     Producción  21:30 a 23:30 = V, cualquier otro horario M.
 """
 import datetime
+import difflib
 import re
 import unicodedata
 
@@ -61,6 +66,18 @@ def leer_personal(texto):
     return personal
 
 
+def turno_por_nombre(texto, personal):
+    """Turno de un nombre escrito a mano o de Telegram, tolerando variantes («Jeremy Ruiz», «jeremmy», «@Rodolfo_gym»): alguna palabra del texto
+    se parece (>= 80 %, misma inicial) al nombre de alguien de `personal`. None si no hay parecido o hay dos turnos distintos."""
+    palabras = [p for p in re.split(r"[^a-z0-9]+", _norm(texto)) if len(p) >= 3]
+    turnos = set()
+    for palabra in palabras:
+        for nombre, turno in personal.items():
+            if palabra == nombre or (palabra[0] == nombre[0] and difflib.SequenceMatcher(None, palabra, nombre).ratio() >= 0.8):
+                turnos.add(turno)
+    return turnos.pop() if len(turnos) == 1 else None
+
+
 class Reglas:
     def __init__(self, zona, qa=False, personal=None, ventana_seg=VENTANA_SEG):
         self.zona, self.qa, self.personal, self.ventana_seg = zona, qa, personal or {}, ventana_seg
@@ -71,7 +88,11 @@ class Reglas:
         for clave in (nombre, nombre.split(" ")[0] if nombre else "", _norm(m["username"]), str(m["usuario_id"] or "")):
             if clave and clave in self.personal:
                 return self.personal[clave]
-        return None
+        return turno_por_nombre(f"{m['usuario'] or ''} {m['username'] or ''}", {k: v for k, v in self.personal.items() if not k.isdigit()})
+
+    def turno_libreta(self, nombre):
+        """Regla principal: el nombre escrito arriba de la libreta (Jeremy = M, Rodolfo = V, según TG_TURNOS_PERSONAL)."""
+        return turno_por_nombre(nombre, {k: v for k, v in self.personal.items() if not k.isdigit()}) if nombre else None
 
     def turno(self, grupo):
         """(turno, origen) con origen = prefijo | persona | hora."""

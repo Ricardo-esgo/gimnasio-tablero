@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import random
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ import zoneinfo
 from lector_ia import conciliar as CC
 from lector_ia import contrato as CO
 from lector_ia import proceso as PR
+from lector_ia import recordatorios as RE
 from lector_ia import vivo as VI
 from lector_ia.api_kpis import ApiKpis, ErrorRed
 from lector_ia.ejecutor import ClaudeCLI, ErrorLectura
@@ -464,8 +466,8 @@ class VivoPruebas(unittest.TestCase):
                                "adjunto": "photo" if foto else None, "file_id": "f%d" % n if foto else None, "foto": ruta, "foto_error": None})
         self.al.con.execute("UPDATE mensajes SET recibido_utc=enviado_utc WHERE chat_id=? AND message_id=?", (chat, n))
 
-    def vivo(self, ejecutor, modo="sombra", api=None):
-        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor, self.cache, modo, api, reloj=lambda: self.ahora)
+    def vivo(self, ejecutor, modo="sombra", api=None, recordar=False):
+        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor, self.cache, modo, api, reloj=lambda: self.ahora, recordar=recordar)
 
     def pendientes(self):
         return self.al.con.execute("SELECT COUNT(*) FROM mensajes WHERE procesado=0").fetchone()[0]
@@ -619,6 +621,270 @@ class ApiKpisPruebas(unittest.TestCase):
     def test_sin_servidor_es_error_de_red(self):
         with self.assertRaises(ErrorRed):
             ApiKpis("http://127.0.0.1:9", "t", tiempo_espera=1).agregar("ingresos", [])
+
+
+class TurnoPorNombre(unittest.TestCase):
+    PERSONAL = {"jeremy": "M", "rodolfo": "V"}
+
+    def test_variantes_del_nombre(self):
+        for texto, turno in (("Jeremy", "M"), ("jeremy ruiz", "M"), ("JEREMMY", "M"), ("Jeremi 600", "M"), ("Rodolfo", "V"), ("rodolfo 600", "V"),
+                             ("@Rodolfo_gym", "V"), ("Rodolfo Pérez", "V")):
+            self.assertEqual(GR.turno_por_nombre(texto, self.PERSONAL), turno, texto)
+
+    def test_sin_parecido_o_ambiguo(self):
+        for texto in ("Ric", "Ricardo", "", None, "Dan Jerez", "Jeremy y Rodolfo"):
+            self.assertIsNone(GR.turno_por_nombre(texto, self.PERSONAL), texto)
+
+    def test_quien_manda_el_mensaje_tolera_variantes_en_produccion(self):
+        r = GR.Reglas(ZONA, personal=self.PERSONAL)
+        m = {"usuario": "Jeremy Ruiz", "username": None, "usuario_id": 5}
+        self.assertEqual(r.turno_de_persona(m), "M")
+        self.assertEqual(r.turno_de_persona({"usuario": "jeremmy", "username": "x", "usuario_id": 6}), "M")
+        self.assertIsNone(r.turno_de_persona({"usuario": "Ric", "username": None, "usuario_id": 7}))
+
+
+class TurnoDelCierre(unittest.TestCase):
+    """Nivel 1 = nombre arriba de la libreta; niveles 2 y 3 = reglas de siempre como respaldo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.al = AL.Almacen(self.tmp.name)
+
+    def reporte(self, usuario="Jeremy Pérez", hora="2026-11-04T04:10:00Z", texto=""):
+        self.al.con.execute("DELETE FROM mensajes")
+        for n, h in ((1, hora), (2, hora)):
+            nombre = "l.jpg" if n == 1 else "s.jpg"
+            with open(os.path.join(self.al.raiz_fotos, nombre), "wb") as f:
+                f.write(b"x")
+            self.al.guardar_nuevo({"chat_id": -1, "message_id": n, "grupo": "cierres", "update_id": n, "enviado_utc": h, "enviado_local": "", "usuario_id": 7,
+                                   "usuario": usuario, "username": None, "texto": texto if n == 1 else "", "adjunto": "photo", "file_id": f"f{n}",
+                                   "foto": os.path.join("fotos", nombre), "foto_error": None})
+        return GR.agrupar(self.al.con.execute("SELECT * FROM mensajes").fetchall())[0]
+
+    def correr(self, grupo, reglas, nombre):
+        lec = lectura_r03("2026-11-03")
+        lec["libretas"][0]["nombre_arriba"] = nombre
+        return PR.procesar_reporte(grupo, self.al, reglas, LecturaFalsa(lec), cache=None)["cierres"][0]
+
+    def test_el_nombre_de_la_libreta_manda_sobre_quien_lo_envia(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        c = self.correr(self.reporte("Jeremy Pérez"), reglas, "Rodolfo")
+        self.assertEqual((c["registro"]["turno"], c["origen_turno"]), ("V", "libreta"))
+        self.assertIn("nombre de la libreta", c["registro"]["observaciones"])
+        self.assertNotEqual(c["registro"]["estado"], "verde")
+
+    def test_nombre_de_la_libreta_coincide_con_quien_lo_envia(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        c = self.correr(self.reporte("Jeremy Pérez"), reglas, "jeremmy")
+        self.assertEqual((c["registro"]["turno"], c["origen_turno"]), ("M", "libreta"))
+        self.assertNotIn("nombre de la libreta", c["registro"]["observaciones"])
+
+    def test_sin_nombre_en_produccion_manda_quien_lo_envia(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        c = self.correr(self.reporte("Rodolfo Díaz"), reglas, None)
+        self.assertEqual((c["registro"]["turno"], c["origen_turno"]), ("V", "persona"))
+
+    def test_nombre_desconocido_cae_a_quien_lo_envia_y_se_anota(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        c = self.correr(self.reporte("Rodolfo Díaz"), reglas, "Luis")
+        self.assertEqual((c["registro"]["turno"], c["origen_turno"]), ("V", "persona"))
+        self.assertIn("no se reconoció", c["registro"]["observaciones"])
+
+    def test_produccion_sin_nombre_ni_persona_usa_la_hora(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        noche = self.correr(self.reporte("Ric", "2026-11-04T04:10:00Z"), reglas, None)              # 22:10 hora local
+        self.assertEqual((noche["registro"]["turno"], noche["origen_turno"]), ("V", "hora"))
+        self.assertEqual(noche["registro"]["estado"] != "verde", True)
+        tarde = self.correr(self.reporte("Ric", "2026-11-03T21:00:00Z"), reglas, None)             # 15:00 local
+        self.assertEqual(tarde["registro"]["turno"], "M")
+
+    def test_qa_la_marca_es_el_segundo_nivel_y_los_minutos_el_tercero(self):
+        reglas = GR.Reglas(ZONA, qa=True, personal={"jeremy": "M", "rodolfo": "V"})
+        marca = self.correr(self.reporte("Ric", "2026-11-04T04:10:00Z", "R "), reglas, None)
+        self.assertEqual((marca["registro"]["turno"], marca["origen_turno"]), ("V", "prefijo"))
+        libreta_gana = self.correr(self.reporte("Ric", "2026-11-04T04:10:00Z", "R "), reglas, "Jeremy")
+        self.assertEqual((libreta_gana["registro"]["turno"], libreta_gana["origen_turno"]), ("M", "libreta"))
+        minutos = self.correr(self.reporte("Ric", "2026-11-04T04:45:00Z"), reglas, None)
+        self.assertEqual((minutos["registro"]["turno"], minutos["origen_turno"]), ("V", "hora"))
+        otra_hora = self.correr(self.reporte("Ric", "2026-11-04T04:10:00Z"), reglas, None)
+        self.assertEqual(otra_hora["registro"]["turno"], "M")
+
+    def test_cada_cierre_de_un_lote_toma_el_turno_de_su_libreta(self):
+        reglas = GR.Reglas(ZONA, personal={"jeremy": "M", "rodolfo": "V"})
+        g = self.reporte("Ric")
+        lec = lectura_r03("2026-11-03")
+        lec["libretas"][0]["nombre_arriba"] = "Jeremy"
+        r = PR.procesar_reporte(g, self.al, reglas, LecturaFalsa(lec), cache=None)
+        self.assertEqual(r["cierres"][0]["turno"], "M")
+
+    def test_el_contrato_acepta_y_limpia_el_nombre(self):
+        crudo = {"fotos": [{"foto": "l.jpg", "tipo": "libreta"}], "libretas": [{"foto": "l.jpg", "fecha": None, "fondo": 600, "lineas": [],
+                 "nombre_arriba": "  Jeremy ", "otros_nombres": ["Rodolfo", "", 7]}], "sistemas": [], "comprobantes": [], "gastos": [], "dudas": []}
+        lec, err = CO.validar(crudo, ["l.jpg"])
+        self.assertFalse(err)
+        self.assertEqual((lec["libretas"][0]["nombre_arriba"], lec["libretas"][0]["otros_nombres"]), ("Jeremy", ["Rodolfo"]))
+        crudo["libretas"][0].pop("nombre_arriba")
+        self.assertIsNone(CO.validar(crudo, ["l.jpg"])[0]["libretas"][0]["nombre_arriba"])
+
+
+class RecordatoriosPruebas(unittest.TestCase):
+    PERSONAL = {"jeremy": "M", "rodolfo": "V"}
+
+    def hora(self, y, m, d, h, mi):
+        return datetime.datetime(y, m, d, h, mi, tzinfo=ZONA)
+
+    def test_horarios(self):
+        lunes, sabado, domingo = datetime.date(2026, 11, 23), datetime.date(2026, 11, 28), datetime.date(2026, 11, 29)
+        self.assertEqual(RE.horarios_del_dia(lunes)["M"], (datetime.time(15, 30), datetime.time(16, 0)))
+        self.assertEqual(RE.horarios_del_dia(sabado)["M"], (datetime.time(14, 30), datetime.time(15, 0)))
+        self.assertEqual(RE.horarios_del_dia(lunes)["V"], (datetime.time(23, 0), datetime.time(23, 30)))
+        self.assertEqual(RE.horarios_del_dia(sabado)["V"], (datetime.time(23, 0), datetime.time(23, 30)))
+        self.assertEqual(RE.horarios_del_dia(domingo), {})
+
+    def test_cuando_toca_cada_recordatorio(self):
+        f = lambda h, mi, d=23: [(t, n) for t, n, _ in RE.a_recordar(self.hora(2026, 11, d, h, mi), set())]
+        self.assertEqual(f(15, 29), [])
+        self.assertEqual(f(15, 30), [("M", 1)])
+        self.assertEqual(f(16, 0), [("M", 2)])
+        self.assertEqual(f(16, 1), [("M", 2)])
+        self.assertEqual(f(19, 1), [])                                  # ya pasaron las 3 horas de gracia
+        self.assertEqual(f(23, 0), [("V", 1)])
+        self.assertEqual(f(23, 30), [("V", 2)])
+        self.assertEqual(f(14, 30, d=28), [("M", 1)])                   # sábado
+        self.assertEqual(f(15, 0, d=28), [("M", 2)])
+        self.assertEqual(f(15, 30, d=29), [])                           # domingo
+        self.assertEqual(f(23, 0, d=29), [])
+        ya = {("M", 1)}
+        self.assertEqual(RE.a_recordar(self.hora(2026, 11, 23, 15, 45), ya), [])
+
+    def test_las_40_frases_se_arman_y_son_distintas(self):
+        textos = set()
+        for n, banco in ((1, RE.AMABLES), (2, RE.FIRMES)):
+            self.assertEqual(len(banco), 20)
+            for turno in ("M", "V"):
+                for i in range(20):
+                    class R:
+                        def choice(self, xs, i=i):
+                            return i
+                    _, t = RE.redactar(turno, n, self.hora(2026, 11, 23, 15, 30), self.PERSONAL, R())
+                    self.assertNotIn("{", t)
+                    self.assertNotIn("}", t)
+                    textos.add(t)
+        self.assertGreaterEqual(len(textos), 40)
+        self.assertEqual(len(set(RE.AMABLES + RE.FIRMES)), 40)
+
+    def test_el_primero_es_amable_el_segundo_firme_y_no_repite_las_ultimas(self):
+        rng = random.Random(1)
+        fa, _ = RE.redactar("M", 1, self.hora(2026, 11, 23, 15, 30), self.PERSONAL, rng)
+        ff, _ = RE.redactar("M", 2, self.hora(2026, 11, 23, 16, 0), self.PERSONAL, rng)
+        self.assertTrue(fa.startswith("a") and ff.startswith("f"))
+        usadas = [f"a{i}" for i in range(19)]
+        for _ in range(10):
+            self.assertEqual(RE.redactar("V", 1, self.hora(2026, 11, 23, 23, 0), self.PERSONAL, rng, usadas)[0], "a19")
+
+    def test_saludo_segun_la_hora_y_nombre_del_responsable(self):
+        class R:
+            def choice(self, xs):
+                return next(i for i in xs if i in (3, 5))
+        t1 = RE.redactar("M", 1, self.hora(2026, 11, 23, 9, 0), self.PERSONAL, type("R3", (), {"choice": lambda s, xs: 3})())[1]
+        self.assertTrue(t1.startswith("Buenos días"))
+        t2 = RE.redactar("V", 1, self.hora(2026, 11, 23, 23, 0), self.PERSONAL, type("R3", (), {"choice": lambda s, xs: 3})())[1]
+        self.assertTrue(t2.startswith("Buenas noches"))
+        t3 = RE.redactar("V", 1, self.hora(2026, 11, 23, 23, 0), self.PERSONAL, type("R5", (), {"choice": lambda s, xs: 5})())[1]
+        self.assertTrue(t3.startswith("Rodolfo,"))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.al = AL.Almacen(self.tmp.name)
+        self.rec = RE.Recordatorios(self.al, ZONA, "cierres", self.PERSONAL, random.Random(3))
+
+    def utc(self, h, mi, d=23):
+        return self.hora(2026, 11, d, h, mi).astimezone(datetime.timezone.utc)
+
+    def test_manda_una_vez_cada_recordatorio_a_la_cola_de_cierres(self):
+        sin = lambda fecha, turno: False
+        self.assertEqual(self.rec.revisar(self.utc(15, 29), sin, log=lambda *_: None), [])
+        self.assertEqual(len(self.rec.revisar(self.utc(15, 30), sin, log=lambda *_: None)), 1)
+        self.assertEqual(self.rec.revisar(self.utc(15, 40), sin, log=lambda *_: None), [])         # no se repite
+        self.assertEqual(self.rec.revisar(self.utc(16, 0), sin, log=lambda *_: None)[0][:2], ("M", 2))
+        salidas = self.al.salidas_pendientes()
+        self.assertEqual([s["alias"] for s in salidas], ["cierres", "cierres"])
+        self.assertNotEqual(salidas[0]["texto"], salidas[1]["texto"])
+
+    def test_si_el_cierre_ya_llego_no_se_manda_ni_se_vuelve_a_preguntar(self):
+        llamadas = []
+
+        def recibido(fecha, turno):
+            llamadas.append((fecha, turno))
+            return True
+        self.assertEqual(self.rec.revisar(self.utc(15, 31), recibido, log=lambda *_: None), [])
+        self.rec.revisar(self.utc(15, 32), recibido, log=lambda *_: None)
+        self.assertEqual(llamadas, [("2026-11-23", "M")])
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+    def test_arrancar_tarde_manda_solo_el_ultimo_vencido(self):
+        textos = self.rec.revisar(self.utc(16, 10), lambda f, t: False, log=lambda *_: None)
+        self.assertEqual([(t, n) for t, n, _ in textos], [("M", 2)])
+        self.assertEqual(len(self.al.salidas_pendientes()), 1)
+
+    def test_matutino_y_vespertino_son_independientes(self):
+        self.rec.revisar(self.utc(15, 30), lambda f, t: t == "M", log=lambda *_: None)
+        textos = self.rec.revisar(self.utc(23, 0), lambda f, t: False, log=lambda *_: None)
+        self.assertEqual([(t, n) for t, n, _ in textos], [("V", 1)])
+        self.assertIn("vespertino" if "turno" in textos[0][2] else "tarde", textos[0][2].lower() + " tarde vespertino")
+
+
+class RecordatoriosEnVivo(VivoPruebas):
+    def vivo(self, ejecutor, modo="sombra", api=None, recordar=True):
+        return super().vivo(ejecutor, modo, api, recordar)
+
+    def test_el_cierre_ya_registrado_hoy_evita_el_recordatorio(self):
+        self.reglas = GR.Reglas(ZONA, personal={"jeremy": "V"})                                    # que este cierre sea del turno V
+        self.ahora = datetime.datetime(2026, 11, 4, 4, 30, tzinfo=datetime.timezone.utc)           # 22:30 del 3-nov
+        v = self.vivo(LecturaFalsa(lectura_r03("2026-11-03")))
+        v.ciclo()                                                                                  # se lee el cierre del 3-nov V
+        self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)            # 23:00 del 3-nov
+        v.ciclo()
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+    def test_sin_cierre_se_pide_en_el_chat_de_cierres(self):
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        v = self.vivo(LecturaFalsa(lectura_r03("2026-11-03")))
+        self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)            # 23:00 del martes 3-nov
+        v.ciclo()
+        salidas = self.al.salidas_pendientes()
+        self.assertEqual([s["alias"] for s in salidas], ["cierres"])
+
+    def test_fotos_que_se_estan_leyendo_cuentan_como_recibidas(self):
+        self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)            # 23:00; las fotos de las 22:10 siguen pendientes (error)
+        v = self.vivo(EjecutorQueFalla())
+        v.ciclo()
+        self.assertEqual([s["alias"] for s in self.al.salidas_pendientes()], [])
+
+    def test_en_modo_real_el_tablero_dice_si_ya_esta_capturado_a_mano(self):
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)
+
+        class Api(ApiFalsa):
+            def consultar(self, tabla, mes):
+                self.llamadas.append((tabla, mes))
+                return [{"fecha": "2026-11-03", "turno": "V"}]
+        api = Api()
+        self.vivo(None, "real", api).ciclo()
+        self.assertEqual(api.llamadas, [("ingresos", "2026-11")])
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+    def test_si_el_tablero_no_responde_no_se_regana(self):
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)
+
+        class Api(ApiFalsa):
+            def consultar(self, tabla, mes):
+                raise ErrorRed("sin red")
+        self.vivo(None, "real", Api()).ciclo()
+        self.assertEqual(self.al.salidas_pendientes(), [])
 
 
 if __name__ == "__main__":

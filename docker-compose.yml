@@ -81,6 +81,7 @@ services:
       IA_MODELO: ${IA_MODELO:-}
       IA_MODO: ${IA_MODO:-sombra}                        # sombra = lee y calcula sin tocar el tablero; real = registra por la API
       IA_INTERVALO_SEG: ${IA_INTERVALO_SEG:-20}
+      IA_RECORDATORIOS: ${IA_RECORDATORIOS:-si}          # el bot pide en el grupo de cierres el cierre que falta (no = apagado)
       API_URL: http://tablero:8080
       API_TOKEN: ${API_TOKEN_ESCRITURA:-}
       TG_CHATS: ${TG_CHATS:-}

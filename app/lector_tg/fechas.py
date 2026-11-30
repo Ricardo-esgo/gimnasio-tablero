@@ -79,12 +79,14 @@ def fecha_del_cierre(pantalla, libreta, llegada_local, turno):
 
 
 def cierres_del_reporte(pantallas, libretas, llegada_local, turno):
-    """Un reporte -> cierres candidatos [{pantalla, libreta, fecha, origen_fecha, turno, dudas}] (todavía sin revisar repetidos)."""
+    """Un reporte -> cierres candidatos [{pantalla, libreta, fecha, origen_fecha, turno, dudas}] (todavía sin revisar repetidos).
+    `turno` es «M»/«V» o una función (pantalla, libreta) -> «M»/«V» cuando cada cierre del reporte puede tener el suyo."""
     salida = []
     for p, l, dudas in emparejar(pantallas, libretas):
-        fecha, origen, d2 = fecha_del_cierre(p, l, llegada_local, turno)
+        t = turno(p, l) if callable(turno) else turno
+        fecha, origen, d2 = fecha_del_cierre(p, l, llegada_local, t)
         salida.append({"pantalla": p["foto"] if p else None, "libreta": l["foto"] if l else None, "fecha": fecha, "origen_fecha": origen,
-                       "turno": turno, "dudas": dudas + d2})
+                       "turno": t, "dudas": dudas + d2})
     return salida
 
 

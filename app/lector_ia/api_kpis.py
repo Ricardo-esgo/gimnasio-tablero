@@ -28,3 +28,12 @@ class ApiKpis:
                 return e.code, {"error": e.reason}
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             raise ErrorRed(f"{type(e).__name__}: {e}")
+
+    def consultar(self, tabla, mes):
+        """GET /api/v1/<tabla>?mes=AAAA-MM -> lista de filas. Lanza ErrorRed si no hay respuesta."""
+        req = urllib.request.Request(f"{self.url}/api/v1/{tabla}?mes={mes}", headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.tiempo_espera) as r:
+                return json.loads(r.read() or b"{}").get("filas", [])
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+            raise ErrorRed(f"{type(e).__name__}: {e}")

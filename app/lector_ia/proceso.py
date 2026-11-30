@@ -176,9 +176,35 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         return {**base, "tipo": "comprobantes" if lectura["comprobantes"] else "otro", "lectura": lectura}
 
     llegada = GR._utc(grupo["mensajes"][0]["enviado_utc"]).astimezone(zona).replace(tzinfo=None)
-    candidatos = FE.cierres_del_reporte(pantallas, libretas, llegada, turno)
     por_foto_l = {l["foto"]: l for l in libretas_l}
     por_foto_s = {s["foto"]: s for s in sistemas_l}
+    origenes = {}
+    avisos_turno = {}
+
+    def turno_del_cierre(p, l):
+        """Nivel 1: el nombre arriba de la libreta. Si no hay o no se reconoce, el turno del reporte (marca, persona u hora)."""
+        nombre = por_foto_l[l["foto"]].get("nombre_arriba") if l else None
+        clave = (p["foto"] if p else None, l["foto"] if l else None)
+        t_nombre = reglas.turno_libreta(nombre) if nombre and hasattr(reglas, "turno_libreta") else None
+        if t_nombre:
+            origenes[clave] = "libreta"
+            if origen_turno == "persona" and t_nombre != turno:
+                avisos_turno[clave] = (f"El turno sale del nombre de la libreta ({nombre}: {t_nombre}), pero el mensaje lo mandó "
+                                       f"{grupo['mensajes'][0]['usuario'] or 'otra persona'}, que corresponde al turno {turno}.")
+            return t_nombre
+        origenes[clave] = origen_turno
+        if origen_turno == "hora":
+            avisos_turno[clave] = "No se pudo saber el turno por la libreta ni por quién lo mandó; se asignó por la hora de llegada del mensaje."
+        elif nombre:
+            avisos_turno[clave] = f"El nombre de la libreta («{nombre}») no se reconoció; el turno salió de {'la marca J/R' if origen_turno == 'prefijo' else 'quién lo mandó'}."
+        return turno
+
+    candidatos = FE.cierres_del_reporte(pantallas, libretas, llegada, turno_del_cierre)
+    for c in candidatos:
+        clave = (c["pantalla"], c["libreta"])
+        c["origen_turno"] = origenes.get(clave, origen_turno)
+        if clave in avisos_turno:
+            c["dudas"] = list(c["dudas"]) + [avisos_turno[clave]]
     for c in candidatos:
         dudas_ia = lectura["dudas"] if len(candidatos) == 1 else []
         otras = list(c["dudas"]) + av_lib + av_sis + [d["texto"] for d in dudas_ia if d["afecta_monto"]]
@@ -186,7 +212,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         comprobantes = list(lectura["comprobantes"]) if len(candidatos) == 1 else []
         if len(candidatos) > 1 and lectura["comprobantes"]:
             otras.append("El reporte trae varios cierres y comprobantes de pago: los comprobantes no se asignaron a ninguno; revisa el electrónico.")
-        sueltos = [x for x in bolsa if not x.get("usado") and x["fecha"] == c["fecha"] and x["turno"] == turno]
+        sueltos = [x for x in bolsa if not x.get("usado") and x["fecha"] == c["fecha"] and x["turno"] == c["turno"]]
         for x in sueltos:
             x["usado"] = True
             comprobantes.append({"monto": x["monto"]})
@@ -205,7 +231,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         obs = " ".join(x for x in (c["obs_cifras"], c["observaciones"] if c["observaciones"] != c["obs_cifras"] else "") if x)
         id_origen = "tg:" + hashlib.sha1(f"{grupo['chat_id']}|{grupo['id']}|{c['pantalla']}|{c['libreta']}".encode()).hexdigest()[:12]
         fotos = [f for f in (c["pantalla"], c["libreta"]) if f] + list((por_foto_s.get(c["pantalla"]) or {}).get("fotos_unidas", [])[1:])
-        c["registro"] = {"tabla": "ingresos", "id_origen": id_origen, "fecha": str(c["fecha"]), "turno": turno, "personal": autor,
+        c["registro"] = {"tabla": "ingresos", "id_origen": id_origen, "fecha": str(c["fecha"]), "turno": c["turno"], "personal": autor,
                          **{k: c[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico", "excedente")},
                          "estado": "rojo" if estado == "rechazado" else estado, "observaciones": obs,
                          "fuente": {"chat_id": grupo["chat_id"], "mensajes": base["mensajes"], "fotos": fotos}}
