@@ -78,13 +78,20 @@ def fecha_del_cierre(pantalla, libreta, llegada_local, turno):
     return dia, "recepcion", dudas
 
 
-def cierres_del_reporte(pantallas, libretas, llegada_local, turno):
+def cierres_del_reporte(pantallas, libretas, llegada_local, turno, forzar=None):
     """Un reporte -> cierres candidatos [{pantalla, libreta, fecha, origen_fecha, turno, dudas}] (todavía sin revisar repetidos).
-    `turno` es «M»/«V» o una función (pantalla, libreta) -> «M»/«V» cuando cada cierre del reporte puede tener el suyo."""
+    `turno` es «M»/«V» o una función (pantalla, libreta) -> «M»/«V» cuando cada cierre del reporte puede tener el suyo.
+    `forzar`: {"foto_pantalla|foto_libreta": fecha} cuando el autor aclaró de qué fecha es el cierre; esa fecha manda sobre las fotos."""
     salida = []
     for p, l, dudas in emparejar(pantallas, libretas):
         t = turno(p, l) if callable(turno) else turno
         fecha, origen, d2 = fecha_del_cierre(p, l, llegada_local, t)
+        clave = f"{p['foto'] if p else ''}|{l['foto'] if l else ''}"
+        if forzar and clave in forzar:
+            nueva = _fecha(forzar[clave])
+            if nueva != fecha:
+                d2 = d2 + [f"El autor aclaró que el cierre es del {nueva} (por las fotos y el mensaje se había calculado el {fecha}); se usó la fecha que indicó."]
+            fecha, origen = nueva, "autor"
         salida.append({"pantalla": p["foto"] if p else None, "libreta": l["foto"] if l else None, "fecha": fecha, "origen_fecha": origen,
                        "turno": t, "dudas": dudas + d2})
     return salida
@@ -101,7 +108,7 @@ def marcar_repetidos(cierres, existentes=()):
     orden = sorted(range(len(cierres)), key=lambda i: (cierres[i]["origen_fecha"] == "recepcion", i))
     for i in orden:
         c = cierres[i]
-        c["estado"], notas = "verde", list(c["dudas"])
+        c["estado"], notas, c["motivos_rojo"] = "verde", list(c["dudas"]), []
         clave = (c["fecha"], c["turno"])
         if clave in ocupadas:
             total = c.get("total")
@@ -113,10 +120,13 @@ def marcar_repetidos(cierres, existentes=()):
                 ocupadas[clave].append(total)
                 monto = "" if total is None else " con un monto distinto"
                 if c["origen_fecha"] == "recepcion":
-                    notas.append(f"ERROR: no se conoce la fecha real de este cierre (en las fotos no se ve fecha; se usó el día en que llegó el mensaje, "
-                                 f"{c['fecha']}) y ya existe un cierre del turno {c['turno']} de ese día{monto}.")
+                    nota = (f"ERROR: no se conoce la fecha real de este cierre (en las fotos no se ve fecha; se usó el día en que llegó el mensaje, "
+                            f"{c['fecha']}) y ya existe un cierre del turno {c['turno']} de ese día{monto}.")
+                    c["motivos_rojo"].append({"codigo": "fecha_desconocida_repetido", "texto": nota})
                 else:
-                    notas.append(f"ERROR: cierre repetido{monto}. Ya existe un cierre del turno {c['turno']} del {c['fecha']} y solo puede haber uno por fecha y turno.")
+                    nota = f"ERROR: cierre repetido{monto}. Ya existe un cierre del turno {c['turno']} del {c['fecha']} y solo puede haber uno por fecha y turno."
+                    c["motivos_rojo"].append({"codigo": "repetido_monto", "texto": nota})
+                notas.append(nota)
         else:
             ocupadas[clave] = [c.get("total")]
             if c["origen_fecha"] == "recepcion":

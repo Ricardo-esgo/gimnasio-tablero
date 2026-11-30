@@ -106,6 +106,7 @@
   let yo = null;
   let activa = null;
   const rev = { verRevisados: true, tabla: 'ingresos', mes: null, meses: [], filas: [], sug: { personal: [], turnos: [], tipos_egreso: [] }, aviso: '' };
+  const errs = { filas: [], aviso: '', hora: '' };
   const usr = { filas: [], aviso: '' };
   const met = { filas: [], aviso: '' };
 
@@ -181,7 +182,71 @@
   const bloqueada = (f) => !f.nuevo && f.srv.revisado === 1;
   const totalFila = (f, tabla) => MONTOS[tabla].reduce((a, k) => a + num(f.v[k]), 0);
 
+  /* ---------- «Error tablero»: reportes de Telegram que no se pudieron registrar ---------- */
+  const cargarErrores = async (silencioso) => {
+    const r = await api('GET', '/api/admin/errores_tablero');
+    if (rev.tabla !== 'errores') return;
+    if (!r.ok) { if (!silencioso) errs.aviso = r.datos.error || 'No se pudo cargar la lista.'; pintarRevision(); return; }
+    errs.filas = r.datos.filas;
+    errs.hora = r.datos.hora;
+    if (!silencioso) errs.aviso = '';
+    pintarRevision();
+  };
+
+  const reenviarErrores = async (cuerpo, confirmacion) => {
+    const r = await api('POST', '/api/admin/errores_tablero/reenviar', cuerpo);
+    errs.aviso = r.ok ? confirmacion : (r.datos.error || 'No se pudo pedir el reenvío.');
+    await cargarErrores(true);
+  };
+
+  const ETIQUETA_ERROR = { reintentando: 'Reintentando', error: 'Error' };
+
+  const pintarErrores = (raiz) => {
+    const selTabla = h('select', { class: 'dash-select', id: 'rev-tabla', 'aria-label': 'Tabla' },
+      h('option', { value: 'ingresos', text: 'Cierre de caja' }),
+      h('option', { value: 'egresos', text: 'Gasto' }),
+      h('option', { value: 'errores', text: 'Error tablero', selected: true }));
+    selTabla.addEventListener('change', () => cargarRevision(selTabla.value, null));
+    const pendientes = errs.filas.filter((f) => !f.reenviando);
+    const barra = h('div', { class: 'adm-bar' },
+      h('label', { class: 'fg-f' }, h('span', { text: 'Tabla' }), selTabla),
+      h('p', { class: 'adm-nota', id: 'err-hora', text: errs.hora ? 'Se actualiza cada 10 s · última: ' + errs.hora : '' }),
+      h('div', { class: 'adm-der adm-acc' },
+        h('button', { type: 'button', class: 'adm-accion', id: 'err-reenviar-todo', text: 'Reenviar todo', disabled: pendientes.length === 0,
+          title: pendientes.length ? 'Reinicia el contador de intentos de los ' + pendientes.length + ' registros pendientes' : 'No hay registros pendientes',
+          onclick: () => reenviarErrores({ todos: true }, 'Reenvío pedido para todos los pendientes; se intentan en unos segundos.') })));
+    const cabecera = h('tr', null,
+      h('th', { text: 'Fecha' }), h('th', { text: 'Tipo' }), h('th', { text: 'Personal' }), h('th', { class: 'num', text: 'Total' }),
+      h('th', { text: 'Estatus' }), h('th', { class: 'num', text: 'Intentos' }), h('th', { text: 'Motivo' }), h('th', { text: '' }));
+    const cuerpo = h('tbody', null);
+    if (!errs.filas.length) cuerpo.append(h('tr', null, h('td', { colspan: 8, class: 'fg-empty', text: 'No hay registros pendientes de enviar al tablero.' })));
+    errs.filas.forEach((f) => {
+      const estatus = f.reenviando ? 'Reenviando…' : (ETIQUETA_ERROR[f.estatus] || f.estatus);
+      cuerpo.append(h('tr', { class: 'is-edicion est-' + (f.estatus === 'error' && !f.reenviando ? 'rojo' : 'amarillo'), 'data-id': f.id },
+        h('td', { text: f.fecha || '—' }),
+        h('td', { text: f.tipo === 'gasto' ? 'Gasto' : 'Cierre' + (f.cierres > 1 ? ' (' + f.cierres + ')' : '') }),
+        h('td', { text: f.personal || '—' }),
+        h('td', { class: 'num', text: f.total === null || f.total === undefined ? '—' : mxn.format(f.total) }),
+        h('td', { text: estatus }),
+        h('td', { class: 'num', text: String(f.intentos) }),
+        h('td', { text: f.motivo || '—' }),
+        h('td', null, h('button', { type: 'button', class: 'fg-btn fg-btn--sm', text: 'Reenviar', disabled: f.reenviando,
+          onclick: () => reenviarErrores({ ids: [f.id] }, 'Reenvío pedido; se intenta en unos segundos.') }))));
+    });
+    vaciar(raiz);
+    poner(raiz, barra, mensaje(errs.aviso, true),
+      h('div', { class: 'fg-scroll adm-grid' }, h('table', { class: 'fg-table adm-tabla', id: 'err-tabla-datos' }, h('thead', null, cabecera), cuerpo)));
+  };
+
+  setInterval(() => { if (perfil === 'admin' && activa === 'revision' && rev.tabla === 'errores' && !document.hidden) cargarErrores(true); }, 10000);
+
   const cargarRevision = async (tabla, mes) => {
+    if (tabla === 'errores') {
+      if (hayCambios(rev.filas)) { rev.aviso = 'Hay cambios sin guardar. Guárdalos o descártalos antes de salir.'; pintarRevision(); return; }
+      rev.tabla = 'errores'; rev.filas = [];
+      await cargarErrores(false);
+      return;
+    }
     const r = await api('GET', '/api/admin/revision?tabla=' + encodeURIComponent(tabla) + (mes ? '&mes=' + encodeURIComponent(mes) : ''));
     if (!r.ok) { rev.aviso = r.datos.error || 'No se pudo cargar la revisión.'; pintarRevision(); return; }
     rev.tabla = r.datos.tabla;
@@ -196,12 +261,14 @@
   const pintarRevision = () => {
     const raiz = $('adm-revision');
     if (!raiz || perfil !== 'admin') return;
+    if (rev.tabla === 'errores') { pintarErrores(raiz); return; }
     const tabla = rev.tabla;
     const cols = COLS[tabla];
     cols.forEach((c) => { if (c.tipo === 'texto') anchoCol[c.k] = Math.min(46, Math.max(MIN_ANCHO[c.k] || 8, ...rev.filas.map((f) => String(f.v[c.k] === null || f.v[c.k] === undefined ? '' : f.v[c.k]).length + (c.justa ? 0 : 3)))); });
     const selTabla = h('select', { class: 'dash-select', id: 'rev-tabla', 'aria-label': 'Tabla' },
       h('option', { value: 'ingresos', text: 'Cierre de caja', selected: tabla === 'ingresos' }),
-      h('option', { value: 'egresos', text: 'Gasto', selected: tabla === 'egresos' }));
+      h('option', { value: 'egresos', text: 'Gasto', selected: tabla === 'egresos' }),
+      h('option', { value: 'errores', text: 'Error tablero' }));
     const meses = rev.meses.slice().reverse();
     const selMes = h('select', { class: 'dash-select', id: 'rev-mes', 'aria-label': 'Mes' },
       meses.length ? meses.map((m) => h('option', { value: m, text: nombreMes(m), selected: m === rev.mes })) : h('option', { value: '', text: 'Sin registros' }));

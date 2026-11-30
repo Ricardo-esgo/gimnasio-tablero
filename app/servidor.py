@@ -38,12 +38,14 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import bd as BD
 import datos as D
+import errores_tablero
 import exportar
 import kpis
 
 DB_DIR = os.environ.get("DB_DIR", "/datos")
 DB_FILE = os.environ.get("DB_FILE", "kpis.db")
 RUTA_DB = str(Path(DB_DIR) / DB_FILE)
+RUTA_ERRORES = str(Path(DB_DIR) / "telegram" / "mensajes.db")
 EXCEL_INICIAL = os.environ.get("EXCEL_INICIAL") or str(Path(DB_DIR) / "Data_Base.xlsx")
 PORT = int(os.environ.get("PORT", "8080"))
 SESION_HORAS = float(os.environ.get("SESSION_HORAS", "12"))
@@ -299,6 +301,18 @@ class Manejador(BaseHTTPRequestHandler):
                     nombre = "kpis-" + time.strftime("%Y%m%d-%H%M") + ".xlsx"
                     return self._enviar(200, datos, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                         {"Content-Disposition": f'attachment; filename="{nombre}"'})
+                if sub == "errores_tablero" and metodo == "GET":
+                    return self._json(200, {"filas": errores_tablero.listar(RUTA_ERRORES), "hora": time.strftime("%H:%M:%S")})
+                if sub == "errores_tablero/reenviar" and metodo == "POST":
+                    cuerpo, err = self._cuerpo(MAX_ADMIN)
+                    if err:
+                        return self._json(err[0], {"error": err[1]})
+                    ids = cuerpo.get("ids") if isinstance(cuerpo, dict) else None
+                    if not (isinstance(cuerpo, dict) and (cuerpo.get("todos") is True or isinstance(ids, list))):
+                        return self._json(400, {"error": "falta 'todos': true o la lista 'ids'"})
+                    n = errores_tablero.reenviar(RUTA_ERRORES, None if cuerpo.get("todos") is True else [str(i) for i in ids][:500])
+                    log(f"{u['user']} pidió reenviar {n} reporte(s) de «error tablero»")
+                    return self._json(200, {"marcados": n})
                 if sub == "usuarios" and metodo == "GET":
                     return self._json(200, {"usuarios": D.listar_usuarios(con), "yo": u["user"]})
                 if sub == "metas" and metodo == "GET":
@@ -424,6 +438,13 @@ class Manejador(BaseHTTPRequestHandler):
                 filtro, args = ("WHERE substr(fecha,1,7)=?", [mes]) if mes else ("", [])
                 filas = [dict(r) for r in con.execute(f"SELECT {cols} FROM {sub} {filtro} ORDER BY fecha, id LIMIT 5000", args)]
                 return self._json(200, {"tabla": sub, "filas": filas})
+            if sub == "catalogos":
+                # Valores únicos de los gastos ya registrados: de ahí salen las opciones que el bot ofrece al preguntar.
+                tipos = list(D.categorias_egreso(con).values())
+                conceptos = {t: [r[0] for r in con.execute("SELECT concepto FROM egresos WHERE tipo=? AND concepto<>'' GROUP BY lower(concepto) "
+                                                           "ORDER BY COUNT(*) DESC, MAX(id) DESC LIMIT 8", (t,))] for t in tipos}
+                return self._json(200, {"tipos": tipos, "conceptos": conceptos,
+                                        "personal": [r[0] for r in con.execute("SELECT DISTINCT personal FROM egresos ORDER BY personal")]})
             if sub == "bitacora":
                 filas = [dict(r) for r in con.execute("SELECT id,hora,tabla,registro_id,id_origen,estado,observaciones FROM bitacora ORDER BY id DESC LIMIT 200")]
                 return self._json(200, {"filas": filas})

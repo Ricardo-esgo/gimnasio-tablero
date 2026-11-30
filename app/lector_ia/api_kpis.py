@@ -37,3 +37,12 @@ class ApiKpis:
                 return json.loads(r.read() or b"{}").get("filas", [])
         except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
             raise ErrorRed(f"{type(e).__name__}: {e}")
+
+    def catalogos(self):
+        """GET /api/v1/catalogos -> {"tipos": [...], "conceptos": {tipo: [...]}, "personal": [...]} con lo que ya hay en los gastos. Lanza ErrorRed."""
+        req = urllib.request.Request(f"{self.url}/api/v1/catalogos", headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.tiempo_espera) as r:
+                return json.loads(r.read() or b"{}")
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+            raise ErrorRed(f"{type(e).__name__}: {e}")

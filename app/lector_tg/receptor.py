@@ -149,8 +149,8 @@ class Receptor:
                 self.al.marcar_salida(s["id"], error=f"no hay un chat con alias «{s['alias']}» en TG_CHATS")
                 continue
             try:
-                self.enviar(chat, s["texto"], s["responde_a"], s["mencionar"])
-                self.al.marcar_salida(s["id"])
+                r = self.enviar(chat, s["texto"], s["responde_a"], tuple(json.loads(s["mencionar"])) if s["mencionar"] else None)
+                self.al.marcar_salida(s["id"], message_id=(r or {}).get("message_id"))
             except ErrorTelegram as e:
                 log(f"AVISO: no se pudo enviar un mensaje a «{s['alias']}»: {e}")
                 self.al.marcar_salida(s["id"], error=str(e))

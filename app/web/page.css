@@ -248,3 +248,6 @@
 
 /* Pantalla bloqueada mientras corre "Aceptar coherentes" */
 .fg-dialog--espera, .fg-dialog--espera::backdrop { cursor: wait; }
+
+.adm-nota { margin: 0; font-size: var(--cds-font-size-body); color: var(--color-fg-muted); align-self: center; }
+#err-tabla-datos td { white-space: normal; vertical-align: top; }

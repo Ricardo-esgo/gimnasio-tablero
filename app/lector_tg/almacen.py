@@ -1,5 +1,6 @@
 """Almacén de mensajes: SQLite propio (telegram/mensajes.db) y fotos en disco. Todo idempotente por (chat_id, message_id)."""
 import datetime
+import json
 import os
 import sqlite3
 
@@ -33,12 +34,30 @@ CREATE TABLE IF NOT EXISTS enviados (
 );
 CREATE TABLE IF NOT EXISTS salida (               -- lo que otros contenedores (la lectura) piden que el bot escriba; solo el receptor tiene el token
     id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL, texto TEXT NOT NULL,
-    responde_a INTEGER, mencionar TEXT, creado_utc TEXT NOT NULL, enviado_utc TEXT, error TEXT
+    responde_a INTEGER, mencionar TEXT, creado_utc TEXT NOT NULL, enviado_utc TEXT, error TEXT, message_id_enviado INTEGER
+);
+CREATE TABLE IF NOT EXISTS aclaraciones (         -- conversaciones del bot con el autor de un reporte (ver lector_ia/aclarar.py)
+    chat_id INTEGER NOT NULL, clave INTEGER NOT NULL,                 -- clave = primer mensaje del reporte
+    estado TEXT NOT NULL,                                             -- esperando | respondida | vencida | cerrada (gastos: esperando | listo | cerrada | error)
+    ronda INTEGER NOT NULL DEFAULT 0, datos TEXT NOT NULL DEFAULT '{}',
+    creado_utc TEXT NOT NULL, actualizado_utc TEXT NOT NULL,
+    PRIMARY KEY (chat_id, clave)
 );
 CREATE TABLE IF NOT EXISTS chats_vistos (        -- solo la identidad del chat (nada de su contenido), para configurar la lista permitida
     chat_id INTEGER PRIMARY KEY, titulo TEXT, tipo TEXT, visto_utc TEXT NOT NULL, mensajes INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS estado (clave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS registro_errores (    -- reportes que no se pudieron registrar en el tablero; los ve y reenvía un admin en Revisión («error tablero»)
+    chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,           -- primer mensaje del reporte
+    tipo TEXT NOT NULL DEFAULT 'cierre',                             -- cierre | gasto
+    fecha TEXT, personal TEXT, total REAL,
+    detalle TEXT NOT NULL DEFAULT '[]',                              -- JSON: [{fecha, turno, total}] de cada cierre del reporte
+    estado TEXT NOT NULL,                                            -- reintentando | error
+    intentos INTEGER NOT NULL DEFAULT 0, motivo TEXT, siguiente_utc TEXT,
+    reenviar INTEGER NOT NULL DEFAULT 0,                             -- 1 = un admin pidió reintentar ya; la lectura lo atiende en su siguiente vuelta
+    creado_utc TEXT NOT NULL, actualizado_utc TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 """
 
 
@@ -65,6 +84,8 @@ class Almacen:
         for col in ("error_lectura", "alertado_utc"):          # bases creadas con una versión anterior
             if col not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
                 self.con.execute(f"ALTER TABLE mensajes ADD COLUMN {col} TEXT")
+        if "message_id_enviado" not in [r["name"] for r in self.con.execute("PRAGMA table_info(salida)")]:
+            self.con.execute("ALTER TABLE salida ADD COLUMN message_id_enviado INTEGER")
 
     # ---- estado (último update_id procesado)
     def ultimo_update(self):
@@ -245,14 +266,73 @@ class Almacen:
 
     # ---- cola de salida: la lectura (que no tiene el token) pide, el receptor escribe
     def encolar_salida(self, alias, texto, responde_a=None, mencionar=None):
-        self.con.execute("INSERT INTO salida (alias, texto, responde_a, mencionar, creado_utc) VALUES (?,?,?,?,?)",
-                         (alias, texto, responde_a, mencionar, iso(ahora_utc())))
+        """`mencionar` = (id de Telegram, nombre) o None. Devuelve el id de la salida (para saber después qué mensaje de Telegram fue)."""
+        return self.con.execute("INSERT INTO salida (alias, texto, responde_a, mencionar, creado_utc) VALUES (?,?,?,?,?)",
+                                (alias, texto, responde_a, json.dumps(list(mencionar)) if mencionar else None, iso(ahora_utc()))).lastrowid
+
+    def salida(self, id_):
+        f = self.con.execute("SELECT * FROM salida WHERE id=?", (id_,)).fetchone()
+        return dict(f) if f else None
 
     def salidas_pendientes(self, limite=5):
         return [dict(f) for f in self.con.execute("SELECT * FROM salida WHERE enviado_utc IS NULL AND error IS NULL ORDER BY id LIMIT ?", (limite,))]
 
-    def marcar_salida(self, id_, error=None):
+    def marcar_salida(self, id_, error=None, message_id=None):
         if error:
             self.con.execute("UPDATE salida SET error=? WHERE id=?", (error[:300], id_))
         else:
-            self.con.execute("UPDATE salida SET enviado_utc=? WHERE id=?", (iso(ahora_utc()), id_))
+            self.con.execute("UPDATE salida SET enviado_utc=?, message_id_enviado=? WHERE id=?", (iso(ahora_utc()), message_id, id_))
+
+    # ---- conversaciones de aclaración
+    def aclaracion(self, chat_id, clave):
+        f = self.con.execute("SELECT * FROM aclaraciones WHERE chat_id=? AND clave=?", (chat_id, clave)).fetchone()
+        if not f:
+            return None
+        d = dict(f)
+        d["datos"] = json.loads(d["datos"] or "{}")
+        return d
+
+    def aclaracion_guardar(self, chat_id, clave, estado, ronda, datos, ahora=None):
+        ahora = iso(ahora or ahora_utc())
+        self.con.execute("INSERT INTO aclaraciones (chat_id, clave, estado, ronda, datos, creado_utc, actualizado_utc) VALUES (?,?,?,?,?,?,?) "
+                         "ON CONFLICT(chat_id, clave) DO UPDATE SET estado=excluded.estado, ronda=excluded.ronda, datos=excluded.datos, actualizado_utc=excluded.actualizado_utc",
+                         (chat_id, clave, estado, ronda, json.dumps(datos, ensure_ascii=False), ahora, ahora))
+
+    def aclaraciones_esperando(self, gasto=False):
+        """Conversaciones que esperan respuesta: las de cierres (clave = id del primer mensaje) o, con gasto=True, las de gastos (clave «g<id>»)."""
+        return [self.aclaracion(f["chat_id"], f["clave"]) for f in self.con.execute(
+            "SELECT chat_id, clave FROM aclaraciones WHERE estado='esperando' AND CAST(clave AS TEXT) " + ("" if gasto else "NOT ") + "LIKE 'g%'")]
+
+    # ---- reportes que no se pudieron registrar (los ve y reenvía un admin en la pantalla Revisión)
+    def error_info(self, chat_id, message_id):
+        return self.con.execute("SELECT * FROM registro_errores WHERE chat_id=? AND message_id=?", (chat_id, message_id)).fetchone()
+
+    def error_anotar(self, chat_id, message_id, tipo, estado, intentos, motivo, siguiente=None, fecha=None, personal=None, total=None, detalle="[]", ahora=None):
+        ahora = iso(ahora or ahora_utc())
+        self.con.execute("INSERT INTO registro_errores (chat_id, message_id, tipo, fecha, personal, total, detalle, estado, intentos, motivo, siguiente_utc, "
+                         "reenviar, creado_utc, actualizado_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?) "
+                         "ON CONFLICT(chat_id, message_id) DO UPDATE SET tipo=excluded.tipo, fecha=excluded.fecha, personal=excluded.personal, total=excluded.total, "
+                         "detalle=excluded.detalle, estado=excluded.estado, intentos=excluded.intentos, motivo=excluded.motivo, "
+                         "siguiente_utc=excluded.siguiente_utc, reenviar=0, actualizado_utc=excluded.actualizado_utc",
+                         (chat_id, message_id, tipo, fecha, personal, total, detalle, estado, intentos, (motivo or "")[:300], siguiente, ahora, ahora))
+
+    def error_quitar(self, chat_id, message_id):
+        self.con.execute("DELETE FROM registro_errores WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+
+    def errores_lista(self):
+        return [dict(f) for f in self.con.execute("SELECT * FROM registro_errores ORDER BY creado_utc, message_id")]
+
+    def error_pedir_reenvio(self, llaves=None):
+        """Marca para reintentar ya los reportes dados [(chat_id, message_id)] o todos (llaves=None). Devuelve cuántos."""
+        if llaves is None:
+            return self.con.execute("UPDATE registro_errores SET reenviar=1").rowcount
+        return sum(self.con.execute("UPDATE registro_errores SET reenviar=1 WHERE chat_id=? AND message_id=?", (c, m)).rowcount for c, m in llaves)
+
+    def errores_por_reenviar(self):
+        return [dict(f) for f in self.con.execute("SELECT * FROM registro_errores WHERE reenviar=1")]
+
+    def error_reiniciar(self, chat_id, message_id, ahora=None):
+        """Contador de intentos en cero y se vuelve a intentar en la siguiente vuelta."""
+        self.con.execute("UPDATE registro_errores SET reenviar=0, intentos=0, estado='reintentando', siguiente_utc=NULL, actualizado_utc=? "
+                         "WHERE chat_id=? AND message_id=?", (iso(ahora or ahora_utc()), chat_id, message_id))
+        self.con.execute("UPDATE mensajes SET error_lectura=NULL WHERE chat_id=? AND message_id=?", (chat_id, message_id))

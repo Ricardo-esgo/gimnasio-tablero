@@ -5,6 +5,7 @@
 Modos (IA_MODO): «sombra» (por omisión) calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
 «real» lo manda a la API. Los errores se avisan en el chat de operaciones por la cola de salida del receptor (este programa no tiene el token del bot).
 """
+import copy
 import datetime
 import json
 import os
@@ -14,6 +15,8 @@ import time
 from lector_tg import almacen as AL
 from lector_tg import grupos as GR
 
+from . import aclarar as AC
+from . import gastos as GA
 from . import proceso as PR
 from . import recordatorios as RE
 from .api_kpis import ApiKpis, ErrorRed
@@ -29,11 +32,13 @@ def log(msg):
 
 class Vivo:
     def __init__(self, almacen, chats, reglas, ejecutor, cache, modo="sombra", api=None, carpeta_sombra=None,
-                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None):
+                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None, aclarar=False, gastos=False):
         self.al, self.chats, self.reglas, self.ejecutor, self.cache = almacen, chats, reglas, ejecutor, cache
         self.modo, self.api, self.margen, self.alias_alertas, self.reloj = modo, api, margen_seg, alias_alertas, reloj
         alias_cierres = next((c["alias"] for c in chats.values() if "cierre" in c["tipos"]), None)
         self.recordatorios = RE.Recordatorios(almacen, reglas.zona, alias_cierres, reglas.personal, rng) if recordar and alias_cierres else None
+        self.aclaraciones = AC.Aclaraciones(almacen, chats, reglas.zona, reloj) if aclarar else None
+        self.gastos = GA.Gastos(self) if gastos else None
         self.sombra = os.path.join(carpeta_sombra or os.path.dirname(cache), "sombra.jsonl")
         if modo == "real" and api is None:
             raise ValueError("El modo real necesita la API del tablero (API_URL y API_TOKEN).")
@@ -79,6 +84,9 @@ class Vivo:
         self.al.encolar_salida(self.alias_alertas, texto)
         log("AVISO a operaciones: " + texto.replace("\n", " "))
 
+    def decir(self, chat_id, texto, autor, responde_a):
+        return AC.decir(self.al, self.chats, chat_id, texto, autor, responde_a)
+
     def _quien(self, g):
         m = g["mensajes"][0]
         return f"{m['usuario'] or '?'} ({m['enviado_local'][:16]})"
@@ -86,10 +94,19 @@ class Vivo:
     # ---------- un reporte
     def atender(self, c, g, ahora):
         ms = g["mensajes"]
-        clave = f"ia_intento:{g['chat_id']}:{ms[0]['message_id']}"
-        info = self._estado(clave, {"n": 0, "siguiente": ""})
-        if info["siguiente"] and info["siguiente"] > AL.iso(ahora):
-            return "espera"
+        fila = self.al.error_info(g["chat_id"], ms[0]["message_id"])
+        if fila and (fila["estado"] == "error" or (fila["siguiente_utc"] and fila["siguiente_utc"] > AL.iso(ahora))):
+            return "espera"                                               # en error: solo un admin lo reenvía desde Revisión
+        if self.gastos:
+            libres = [m for m in ms if not self.gastos.es_pendiente(m)]       # un gasto que se está reintentando no se marca como procesado aquí
+            if len(libres) != len(ms):
+                if not libres:
+                    return "espera"
+                g = dict(g, mensajes=libres, id=g["id"] if g["id"] in {m["message_id"] for m in libres} else libres[0]["message_id"])
+                ms = libres
+        conv = self.al.aclaracion(g["chat_id"], ms[0]["message_id"]) if self.aclaraciones else None
+        if conv and conv["estado"] == "esperando":
+            return "espera"                                               # el bot le preguntó algo al autor y espera su respuesta
         if "cierre" not in c["tipos"]:
             self.al.marcar_procesados(ms)                                 # los gastos y avisos de pago de otros chats llegan en una etapa posterior
             return "ignorado"
@@ -99,9 +116,20 @@ class Vivo:
 
         bolsa = self._bolsa(ahora)
         previa = PR.obtener_lectura(g, self.al, self.reglas.zona, self.ejecutor, self.cache)
-        r = PR.procesar_reporte(g, self.al, self.reglas, self.ejecutor, (), self.cache, bolsa, previa=previa)
+        notas, forzar = [], None
+        if conv:                                                          # el autor ya contestó (o no contestó a tiempo): se vuelve a evaluar con eso
+            previa, fallo = self._con_respuesta(g, conv, previa)
+            if fallo:
+                return self._fallo(g, ms, ahora, fallo)
+            notas = self.aclaraciones.notas(conv)
+            forzar = self._fecha_del_autor(conv, ahora)
+        r = self._procesar(g, previa, bolsa, forzar, notas)
+        if self.aclaraciones and r["tipo"] == "cierre":
+            accion, r = self._decidir(g, r, conv, previa, bolsa, forzar, notas, ahora)
+            if accion == "pregunta":
+                return "pregunta"
         if r["tipo"] in ("error", "sin_lectura"):
-            return self._fallo(clave, info, g, ms, ahora, r["avisos"][0] if r["avisos"] else "error de lectura")
+            return self._fallo(g, ms, ahora, r["avisos"][0] if r["avisos"] else "error de lectura")
         if r["tipo"] == "otro":
             self.al.marcar_procesados(ms)
             return "otro"
@@ -118,24 +146,111 @@ class Vivo:
             log(f"Reporte de {self._quien(g)}: cierre {c2['registro']['fecha']} {c2['registro']['turno']} rechazado (repetido).")
         resultado = self._registrar(g, registros)
         if resultado == "reintentar":
-            return self._fallo(clave, info, g, ms, ahora, "no hubo respuesta del tablero")
+            return self._fallo(g, ms, ahora, "no hubo respuesta del tablero", registros=registros)
         if resultado.startswith("error:"):
-            return self._fallo(clave, info, g, ms, ahora, resultado[6:], definitivo=True)
+            return self._fallo(g, ms, ahora, resultado[6:], definitivo=True, registros=registros)
         self._guardar_bolsa(bolsa)                                        # con las marcas de «usado»
         self._anotar_cierres(r["cierres"])
         self.al.marcar_procesados(ms)
+        if conv:
+            self._cerrar_conversacion(conv, r, ahora)
+        self.al.error_quitar(g["chat_id"], ms[0]["message_id"])           # si estaba en la lista de errores, sale sola
         return resultado
+
+    # ---------- aclaraciones con el autor (cierres que quedarían en rojo)
+    def _procesar(self, g, previa, bolsa, forzar, notas, existentes=()):
+        """procesar_reporte; con aclaraciones activas primero se ve (en una copia de la bolsa) qué cierres salen y se compara con lo ya registrado."""
+        kw = dict(cache=self.cache, previa=previa, forzar_fechas=forzar, aclaraciones=notas)
+        if self.aclaraciones is None:
+            return PR.procesar_reporte(g, self.al, self.reglas, self.ejecutor, existentes, bolsa=bolsa, **kw)
+        r0 = PR.procesar_reporte(g, self.al, self.reglas, self.ejecutor, existentes, bolsa=copy.deepcopy(bolsa), **kw)
+        ex = self._existentes(r0) if r0["tipo"] == "cierre" and not existentes else existentes
+        return PR.procesar_reporte(g, self.al, self.reglas, self.ejecutor, ex, bolsa=bolsa, **kw)
+
+    def _existentes(self, r):
+        """(fecha, turno, total) de lo que ya hay en el tablero (o, en modo sombra, de lo ya leído) para esas fechas, sin contar este mismo reporte."""
+        propios = {c["registro"]["id_origen"] for c in r["cierres"]}
+        filas = None
+        if self.api is not None and hasattr(self.api, "consultar"):
+            try:
+                filas = []
+                for mes in sorted({c["registro"]["fecha"][:7] for c in r["cierres"]}):
+                    for f in self.api.consultar("ingresos", mes):
+                        if f.get("id_origen") in propios:
+                            continue
+                        filas.append((str(f["fecha"]), f["turno"], sum(float(f.get(k) or 0) for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico"))))
+            except ErrorRed:
+                filas = None
+        if filas is None:                                                  # sin API o sin respuesta: lo que este programa ya registró
+            filas = []
+            for x in self._estado("ia_cierres", []):
+                p = x.split("|")
+                if len(p) >= 4 and p[3] not in propios:
+                    filas.append((p[0], p[1], float(p[2])))
+        return filas
+
+    def _con_respuesta(self, g, conv, previa):
+        """Suma a la lectura del reporte las fotos nuevas que mandó el autor (sustituyen a las del mismo tipo). -> (previa, error|None)"""
+        fotos = [dict(f) for f in self.aclaraciones.filas_reclamadas(conv) if f["adjunto"] == "photo"]
+        if not fotos or previa[2]:
+            return previa, None
+        extra = {"id": f"{g['id']}a{max(f['message_id'] for f in fotos)}", "chat_id": g["chat_id"], "mensajes": fotos, "dueno": g["dueno"]}
+        nueva, avisos, error = PR.obtener_lectura(extra, self.al, self.reglas.zona, self.ejecutor, self.cache)
+        if error:
+            return previa, error[1]
+        if nueva is None:
+            return previa, None
+        return (PR.combinar_lecturas(previa[0], nueva), previa[1] + avisos, None), None
+
+    def _fecha_del_autor(self, conv, ahora):
+        d = conv["datos"]
+        if not any(c in ("repetido_monto", "fecha_desconocida_repetido") for c in d["preguntados"]):
+            return None
+        textos = self.aclaraciones.textos_del_autor(conv)
+        if (d.get("fecha_autor") or {}).get("textos") != textos:
+            f = AC.fecha_del_autor(self.ejecutor, textos, ahora.astimezone(self.reglas.zona).date())
+            d["fecha_autor"] = {"textos": textos, "fecha": str(f) if f else ""}
+            self.al.aclaracion_guardar(conv["chat_id"], conv["clave"], conv["estado"], conv["ronda"], d, ahora)
+        f = d["fecha_autor"]["fecha"]
+        return {d["cierre"]["clave"]: f} if f else None
+
+    def _decidir(self, g, r, conv, previa, bolsa, forzar, notas, ahora):
+        """-> (accion, r). accion «pregunta» si se le preguntó algo al autor (el reporte espera); None si se puede registrar r tal cual."""
+        pend = AC.elegir_motivo(r["cierres"])
+        if not pend:
+            return None, r
+        cierre, motivo = pend
+        if conv is None:
+            expl = (r["lectura"].get("explicacion") or "").strip()
+            if motivo["codigo"] in AC.SE_EXPLICAN and expl:                # el reporte ya trae la explicación: se registra con ella
+                nota = f"Explicación del autor en el reporte: «{expl[:AC.MAX_NOTA]}»"
+                fresca = self._bolsa(ahora)                                # la corrida anterior ya marcó avisos como usados: se repite desde cero
+                r2 = self._procesar(g, previa, fresca, forzar, notas + [nota])
+                bolsa[:] = fresca
+                return None, r2
+        elif conv["estado"] == "vencida" or not conv["datos"].get("foto_en_ronda") or conv["ronda"] >= AC.MAX_RONDAS:
+            return None, r                                                 # solo con fotos nuevas que siguen sin cuadrar se pregunta otra vez
+        self.aclaraciones.preguntar(g, cierre, motivo, conv, ahora)
+        log(f"Reporte de {self._quien(g)}: el cierre {cierre['fecha']} {cierre['turno']} quedaría en rojo ({motivo['codigo']}); se le preguntó al autor.")
+        return "pregunta", r
+
+    def _cerrar_conversacion(self, conv, r, ahora):
+        d = conv["datos"]
+        c = next((c for c in r["cierres"] if f"{c['pantalla'] or ''}|{c['libreta'] or ''}" == d["cierre"]["clave"]), None) or (r["cierres"][0] if r["cierres"] else None)
+        self.aclaraciones.cerrar(conv, ahora)
+        if c:
+            self.aclaraciones.avisar_cierre(conv, {"turno": c["turno"], "fecha": c["fecha"]}, c["estado_final"], conv["estado"] == "vencida")
 
     # ---------- recordatorios del cierre que falta
     def _anotar_cierres(self, cierres):
         """Recuerda qué (fecha, turno) ya llegaron, aunque el tablero los haya rechazado por repetidos."""
         hoy = self.reloj().date()
         vistos = [x for x in self._estado("ia_cierres", []) if x.split("|")[0] >= str(hoy - datetime.timedelta(days=14))]
-        vistos += [f"{c['registro']['fecha']}|{c['registro']['turno']}" for c in cierres]
+        vistos += [f"{c['registro']['fecha']}|{c['registro']['turno']}|{round(c['total'], 2)}|{c['registro']['id_origen']}" for c in cierres]
         self._guardar("ia_cierres", sorted(set(vistos)))
 
     def _cierre_recibido(self, fecha, turno):
-        if f"{fecha}|{turno}" in self._estado("ia_cierres", []):
+        if (fecha, turno) in [tuple(x.split("|")[:2]) for x in self._estado("ia_cierres", [])]:
             return True
         inicio = datetime.datetime.combine(datetime.date.fromisoformat(fecha), datetime.time(0), self.reglas.zona).astimezone(datetime.timezone.utc)
         for chat_id, c in self.chats.items():                              # fotos de hoy que todavía se están leyendo o reintentando
@@ -154,19 +269,36 @@ class Vivo:
             self.recordatorios.revisar(self.reloj(), self._cierre_recibido, log)
 
     # ---------- fallos
-    def _fallo(self, clave, info, g, ms, ahora, motivo, definitivo=False):
-        info["n"] += 1
-        if definitivo or info["n"] > len(REINTENTOS):
+    def _fallo(self, g, ms, ahora, motivo, definitivo=False, registros=None):
+        """Anota el fallo en la tabla de errores (la que ve el admin en Revisión): 4 intentos a 1, 5 y 15 min y después queda en error."""
+        llave = (g["chat_id"], ms[0]["message_id"])
+        previo = self.al.error_info(*llave)
+        intentos = (previo["intentos"] if previo else 0) + 1
+        registros = registros or []
+        total = round(sum(r[k] for r in registros for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico")), 2) if registros else None
+        datos = dict(tipo="cierre", personal=(ms[0]["usuario"] or "").split()[0] if (ms[0]["usuario"] or "").split() else "", total=total,
+                     fecha=registros[0]["fecha"] if registros else GR._utc(ms[0]["enviado_utc"]).astimezone(self.reglas.zona).date().isoformat(),
+                     detalle=json.dumps([{"fecha": r["fecha"], "turno": r["turno"], "total": round(sum(r[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico")), 2)}
+                                         for r in registros], ensure_ascii=False))
+        if definitivo or intentos > len(REINTENTOS):
             self.al.marcar_error(g["chat_id"], ms[0]["message_id"], motivo)
-            self._guardar(clave, {"n": info["n"], "siguiente": AL.iso(ahora + datetime.timedelta(days=3650))})   # ya no se reintenta solo
+            self.al.error_anotar(*llave, estado="error", intentos=intentos, motivo=motivo, ahora=ahora, **datos)
             self.avisar(f"No pude registrar el reporte de {self._quien(g)} (mensaje #{ms[0]['message_id']}): {motivo}. "
-                        "Las fotos se conservan; hay que revisarlo.")
+                        "Las fotos se conservan; un administrador puede reenviarlo desde Revisión (opción «error tablero»).")
             return "error"
-        espera = REINTENTOS[info["n"] - 1]
-        info["siguiente"] = AL.iso(ahora + datetime.timedelta(seconds=espera))
-        self._guardar(clave, info)
-        log(f"Reporte de {self._quien(g)}: {motivo}; reintento en {espera} s (intento {info['n']}).")
+        espera = REINTENTOS[intentos - 1]
+        self.al.error_anotar(*llave, estado="reintentando", intentos=intentos, motivo=motivo, ahora=ahora,
+                             siguiente=AL.iso(ahora + datetime.timedelta(seconds=espera)), **datos)
+        log(f"Reporte de {self._quien(g)}: {motivo}; reintento en {espera} s (intento {intentos}).")
         return "reintento"
+
+    def _aplicar_reenvios(self, ahora):
+        """Un admin pulsó «Reenviar» en Revisión: contador en cero y se vuelve a intentar en esta vuelta."""
+        for f in self.al.errores_por_reenviar():
+            self.al.error_reiniciar(f["chat_id"], f["message_id"], ahora)
+            if f["tipo"] == "gasto" and self.gastos:
+                self.gastos.reiniciar(f["chat_id"], f["message_id"], ahora)
+            log(f"Reenvío pedido desde Revisión para el reporte #{f['message_id']}: contador de intentos en cero.")
 
     def _registrar(self, g, registros):
         if not registros:
@@ -211,6 +343,17 @@ class Vivo:
         ahora = self.reloj()
         self.al.latido_lectura(ahora)
         hechos = 0
+        self._aplicar_reenvios(ahora)
+        if self.aclaraciones:
+            try:
+                self.aclaraciones.avanzar(ahora, log)
+            except Exception as e:
+                log(f"ERROR en las aclaraciones: {type(e).__name__}: {e}")
+        if self.gastos:
+            try:
+                self.gastos.ciclo(ahora)
+            except Exception as e:
+                log(f"ERROR en los gastos: {type(e).__name__}: {e}")
         for c, g in self.reportes_listos(ahora):
             try:
                 self.atender(c, g, ahora)
@@ -244,10 +387,12 @@ def correr(entorno=os.environ, parar=lambda: False):
     cache = os.path.join(entorno.get("DB_DIR", "/datos"), "lector_ia", "lecturas")
     ejecutor = ClaudeCLI(entorno.get("IA_EJECUTABLE", "claude"), entorno.get("IA_MODELO") or None)
     recordar = (entorno.get("IA_RECORDATORIOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
-    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar)
+    aclarar = (entorno.get("IA_ACLARACIONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
+    gastos = (entorno.get("IA_GASTOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
+    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar, aclarar=aclarar, gastos=gastos)
     intervalo = float(entorno.get("IA_INTERVALO_SEG") or 20)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
-        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Un reporte se lee cuando pasan {reglas.ventana_seg / 60:g} min sin mensajes nuevos.")
+        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte se lee cuando pasan {reglas.ventana_seg / 60:g} min sin mensajes nuevos.")
     while not parar():
         try:
             vivo.ciclo()

@@ -92,6 +92,7 @@ def clasificar_renglones(renglones, lineas):
 def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
     """-> {mem_efectivo, mem_electronico, mer_efectivo, mer_electronico, excedente, estado, observaciones}"""
     rojo, amarillo = [], []
+    codigos = []                          # motivos del rojo con su código, para que el bot pueda preguntar al autor (aclarar.py)
     notas = []
     amarillo += list(dudas)               # dudas que impiden dar una cifra por buena
     notas += list(notas_lectura)          # dudas de lectura que las demás fotos ya corroboran: solo se anotan
@@ -106,10 +107,14 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
     total_sis = _num(sistema.get("total")) if sistema else None
     morralla = _num(sistema.get("morralla")) if sistema else None
 
+    def _rojo(codigo, texto):
+        rojo.append(texto)
+        codigos.append({"codigo": codigo, "texto": texto})
+
     if libreta is None:
-        rojo.append("Falta la foto de la libreta: no se sabe qué parte del cierre son membresías y qué parte productos.")
+        _rojo("falta_libreta", "Falta la foto de la libreta: no se sabe qué parte del cierre son membresías y qué parte productos.")
     if sistema is None:
-        rojo.append("Falta la foto del sistema: se usó la libreta y no se puede calcular el excedente.")
+        _rojo("falta_sistema", "Falta la foto del sistema: se usó la libreta y no se puede calcular el excedente.")
 
     # --- lo que la libreta escribió contra lo que suman sus líneas (no se corrige en silencio)
     if libreta is not None:
@@ -172,13 +177,13 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
                                  f"({_m(gastos)}); es un egreso, no excedente.")
                 else:
                     excedente = round(crudo, 2)
-                    rojo.append(f"Excedente de {_m(excedente)} sin explicar: declarado en caja {_m(declarado)} contra efectivo esperado "
+                    _rojo("excedente", f"Excedente de {_m(excedente)} sin explicar: declarado en caja {_m(declarado)} contra efectivo esperado "
                                 f"{_m(total_sis - electronico)} (total {_m(total_sis)} − electrónico {_m(electronico)}).")
             else:
                 amarillo.append("No hay efectivo declarado (ni morralla ni total escrito): no se pudo calcular el excedente.")
         # la libreta no cuadra con el sistema ni consigo misma
         if fuente == "sistema" and libreta is not None and candidatas_libreta and not any(_cerca(t, total_sis) for t in candidatas_libreta):
-            rojo.append(f"La libreta suma {_m(candidatas_libreta[0])} (membresías {_m(ml)} + productos {_m(pl)}) y el sistema marca {_m(total_sis)}: "
+            _rojo("libreta_no_cuadra", f"La libreta suma {_m(candidatas_libreta[0])} (membresías {_m(ml)} + productos {_m(pl)}) y el sistema marca {_m(total_sis)}: "
                         f"diferencia de {_m(total_sis - candidatas_libreta[0])}; se registró el sistema.")
     elif libreta is not None:
         total, fuente = suma_escrita if suma_escrita is not None else suma_lineas, "libreta"
@@ -198,7 +203,7 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
         elif libreta is not None:
             membresias = ml
             if membresias > total + TOL:
-                rojo.append(f"Las membresías de la libreta ({_m(ml)}) superan el total del sistema ({_m(total)}).")
+                _rojo("membresias_superan", f"Las membresías de la libreta ({_m(ml)}) superan el total del sistema ({_m(total)}).")
                 membresias = total
         else:
             membresias = total
@@ -210,4 +215,4 @@ def conciliar(libreta, sistema, comprobantes=(), dudas=(), notas_lectura=()):
     estado = "rojo" if rojo else "amarillo" if amarillo else "verde"
     return {"mem_efectivo": round(membresias - el_mem, 2), "mem_electronico": round(el_mem, 2),
             "mer_efectivo": round(mercancias - el_mer, 2), "mer_electronico": round(el_mer, 2),
-            "excedente": excedente, "estado": estado, "observaciones": " ".join(rojo + amarillo + notas)}
+            "excedente": excedente, "estado": estado, "observaciones": " ".join(rojo + amarillo + notas), "motivos_rojo": codigos}

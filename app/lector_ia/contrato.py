@@ -35,6 +35,9 @@ copia ESE monto en "electronico_escrito" (solo el monto de lo electrónico, no e
 «sobran 20»), ponlo en "ajuste_efectivo" como {"monto": 120, "tipo": "faltante"} (o "sobrante"). Si no hay, deja ambos en null. Los renglones de
 la tabla de ventas del sistema van en "renglones" como lista de números, uno por renglón y tal cual aparecen (columna Total).
 
+Explicación: si en los mensajes del reporte o en la libreta la persona explicó por qué hay una diferencia de dinero o de cifras («se dio cambio de 50», «faltó para el
+repartidor», «se cobró de más a un socio»), cópiala en "explicacion" en una frase corta; si no explicó nada, null.
+
 Nombre de la libreta: en la parte de arriba de la hoja, junto al fondo (600), suele estar escrito el nombre de quien hizo el cierre («Jeremy 600», «Rodolfo 600»).
 Copia en "nombre_arriba" ese nombre tal cual lo escribieron. A veces aparecen dos nombres en la hoja (uno de un turno anterior o de otra parte de la hoja): en
 "nombre_arriba" va SOLO el que está arriba de los datos del cierre (el más cercano por encima de la primera línea de ventas); el otro va en "otros_nombres".
@@ -62,7 +65,8 @@ Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma e
                 "pago_efectivo": null, "pago_tarjetas": null, "morralla": null, "fondo_caja": null}],
   "comprobantes": [{"foto": "archivo.jpg", "tipo": "spei|terminal|otro", "monto": 0, "fecha": null, "detalle": ""}],
   "gastos": [{"foto": "archivo.jpg", "monto": 0, "concepto": "", "fecha": null}],
-  "dudas": [{"texto": "lo que no se lee, está cortado o contradice a otra foto o mensaje", "afecta_monto": false}]
+  "dudas": [{"texto": "lo que no se lee, está cortado o contradice a otra foto o mensaje", "afecta_monto": false}],
+  "explicacion": null
 }
 Una libreta y un sistema por cada foto de ese tipo que no sea duplicada. Si no hay de un tipo, deja su lista vacía."""
 
@@ -207,7 +211,8 @@ def _validar(crudo, nombres_fotos):
     if errores:
         return None, errores
     return {"fotos": fotos, "libretas": libretas, "sistemas": sistemas, "comprobantes": comprobantes, "gastos": gastos,
-            "dudas": [_duda(d) for d in (crudo.get("dudas") or [])[:MAX_DUDAS]]}, []
+            "dudas": [_duda(d) for d in (crudo.get("dudas") or [])[:MAX_DUDAS]],
+            "explicacion": _corto(crudo.get("explicacion")) if isinstance(crudo.get("explicacion"), str) and crudo.get("explicacion").strip() else None}, []
 
 
 def extraer_json(texto):

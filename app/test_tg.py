@@ -739,6 +739,17 @@ class Envio(Base):
         self.assertEqual(e["reply_parameters"]["message_id"], 10)
         self.assertEqual(self.rec.al.con.execute("SELECT responde_a FROM enviados").fetchone()[0], 10)
 
+    def test_la_cola_de_salida_menciona_al_autor_y_guarda_el_id_del_mensaje_enviado(self):
+        alias = self.rec.chats[CIERRES]["alias"]
+        n = self.rec.al.encolar_salida(alias, "¿me ayudas?", responde_a=10, mencionar=(50, "José"))
+        self.rec.vaciar_salida()
+        e = self.sim.enviados[0]
+        self.assertEqual(e["text"], "José, ¿me ayudas?")
+        self.assertEqual(e["entities"][0]["user"]["id"], 50)
+        fila = self.rec.al.salida(n)
+        self.assertTrue(fila["enviado_utc"])
+        self.assertIsNotNone(fila["message_id_enviado"])
+
     def test_no_escribe_en_chats_no_permitidos(self):
         with self.assertRaises(ValueError):
             self.rec.enviar(OTRO, "hola")

@@ -34,6 +34,24 @@ class ClaudeCLI:
             raise ErrorLectura(f"claude respondió con error: {str(sobre.get('result'))[:300]}")
         return sobre.get("result", "") if isinstance(sobre, dict) else r.stdout
 
+    def preguntar(self, prompt, fotos=()):
+        """Pregunta que debe responderse con un objeto JSON -> dict (solo texto, o con fotos [(nombre, ruta)] que Claude abre con Read). Lanza ErrorLectura si no se obtiene."""
+        problema = None
+        carpetas = sorted({os.path.dirname(os.path.abspath(r)) for _, r in fotos})
+        if fotos:
+            prompt += "\n\nFOTOS (ábrelas con la herramienta Read):\n" + "\n".join(f"- {n}: {r}" for n, r in fotos)
+        for intento in range(1, 3):
+            pedido = prompt if problema is None else prompt + f"\n\nTU RESPUESTA ANTERIOR NO SIRVIÓ: {problema}\nResponde SOLO con el JSON."
+            try:
+                crudo = CO.extraer_json(self._llamar(pedido, carpetas))
+            except (subprocess.TimeoutExpired, ErrorLectura) as e:
+                problema = str(e) or "tiempo agotado"
+                continue
+            if isinstance(crudo, dict):
+                return crudo
+            problema = "no entregaste un JSON válido"
+        raise ErrorLectura(f"no se pudo interpretar el mensaje: {problema}")
+
     def leer(self, fotos, mensajes):
         """fotos: [(nombre, ruta)] -> lectura validada (dict). Reintenta si la respuesta no es JSON o no cumple el contrato."""
         prompt = CO.construir_prompt(fotos, mensajes)

@@ -1,7 +1,7 @@
 """Recordatorios del bot en el grupo de cierres cuando falta el cierre del turno del día.
 
   Lunes a viernes   M: 15:30 y 16:00      V: 23:00 y 23:30
-  Sábado            M: 14:30 y 15:00      V: 23:00 y 23:30
+  Sábado            M: 14:30 y 15:00      V: 19:30 y 20:00
   Domingo           ninguno (no hay cierres)
 
 El primer recordatorio usa una frase amable y el segundo una firme (hay 20 de cada una; se elige al azar sin repetir las últimas usadas, para
@@ -12,7 +12,7 @@ import datetime
 import random
 
 T = datetime.time
-HORARIOS = {"M": ((T(15, 30), T(16, 0)), (T(14, 30), T(15, 0))), "V": ((T(23, 0), T(23, 30)), (T(23, 0), T(23, 30)))}   # (entre semana, sábado)
+HORARIOS = {"M": ((T(15, 30), T(16, 0)), (T(14, 30), T(15, 0))), "V": ((T(23, 0), T(23, 30)), (T(19, 30), T(20, 0)))}   # (entre semana, sábado)
 GRACIA = datetime.timedelta(hours=3)
 RECUERDA_ULTIMAS = 12
 

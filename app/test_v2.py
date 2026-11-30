@@ -336,6 +336,38 @@ class Servidor(unittest.TestCase):
         self.assertEqual(self.llamar("GET", "/api/datos")[0], 401)
         self.assertEqual(self.llamar("POST", "/api/login", {"usuario": "Ricardo", "clave": "mala"})[0], 401)
 
+    def test_error_tablero_lista_y_reenvia_solo_admin(self):
+        """La pantalla «error tablero» lee registro_errores (de la lectura con Claude) y pide el reenvío con una bandera."""
+        from lector_tg import almacen as AL
+        carpeta = tempfile.mkdtemp()
+        al = AL.Almacen(carpeta)
+        S.RUTA_ERRORES = os.path.join(carpeta, "mensajes.db")
+        try:
+            sin_tabla = self.entrar()
+            self.assertEqual(self.llamar("GET", "/api/admin/errores_tablero", cookie=sin_tabla)[1]["filas"], [])
+            al.error_anotar(-1, 10, "cierre", "reintentando", 2, "no hubo respuesta del tablero", siguiente="2026-11-30T09:00:00Z", fecha="2026-11-29",
+                            personal="Jeremy", total=1100.0, detalle='[{"fecha": "2026-11-28", "turno": "M", "total": 400}, {"fecha": "2026-11-29", "turno": "M", "total": 700}]')
+            al.error_anotar(-1, 20, "cierre", "error", 4, "el tablero respondió 422", fecha="2026-11-29", personal="Rodolfo", total=None)
+            ck = self.entrar()
+            st, j, _ = self.llamar("GET", "/api/admin/errores_tablero", cookie=ck)
+            self.assertEqual(st, 200)
+            primera, segunda = j["filas"]
+            self.assertEqual((primera["id"], primera["fecha"], primera["total"], primera["estatus"], primera["intentos"], primera["cierres"]),
+                             ("-1:10", "2026-11-28, 2026-11-29", 1100.0, "reintentando", 2, 2))
+            self.assertEqual((segunda["estatus"], segunda["total"], segunda["reenviando"]), ("error", None, False))
+            # Dan (user) no ve ni reenvía
+            cd = self.entrar("Dan", "clave-dan")
+            self.assertEqual(self.llamar("GET", "/api/admin/errores_tablero", cookie=cd)[0], 403)
+            self.assertEqual(self.llamar("POST", "/api/admin/errores_tablero/reenviar", {"todos": True}, cookie=cd)[0], 403)
+            # reenviar uno, luego todos; cuerpos inválidos
+            self.assertEqual(self.llamar("POST", "/api/admin/errores_tablero/reenviar", {"ids": ["-1:20", "x:y", "-1:99"]}, cookie=ck)[1], {"marcados": 1})
+            self.assertEqual([f["reenviando"] for f in self.llamar("GET", "/api/admin/errores_tablero", cookie=ck)[1]["filas"]], [False, True])
+            self.assertEqual(self.llamar("POST", "/api/admin/errores_tablero/reenviar", {"todos": True}, cookie=ck)[1], {"marcados": 2})
+            self.assertEqual(self.llamar("POST", "/api/admin/errores_tablero/reenviar", {}, cookie=ck)[0], 400)
+            self.assertEqual(len(al.errores_por_reenviar()), 2)                       # lo que lee la lectura en su siguiente vuelta
+        finally:
+            S.RUTA_ERRORES = os.path.join(S.DB_DIR, "telegram", "mensajes.db")
+
     def test_user_no_entra_a_admin(self):
         ck = self.entrar("Dan", "clave-dan")
         for m, r in [("GET", "/api/admin/revision"), ("GET", "/api/admin/usuarios"), ("GET", "/api/admin/exportar.xlsx"),
@@ -424,6 +456,19 @@ class Servidor(unittest.TestCase):
         self.assertEqual(self.llamar("POST", "/api/v1/ingresos", CIERRE, token="tl")[0], 403)
         self.assertEqual(self.llamar("GET", "/api/v1/ingresos", token="tl")[0], 200)
         self.assertEqual(self.llamar("GET", "/api/v1/estado", token="tw")[0], 200)
+
+    def test_api_catalogos_trae_los_valores_unicos_de_los_gastos(self):
+        for n, (tipo, concepto) in enumerate((("Mercancía", "compras mercancías Aurrerá"), ("Mercancía", "compras mercancías Aurrerá"), ("Insumos", "limpieza"))):
+            st, j, _ = self.llamar("POST", "/api/v1/egresos", {"id_origen": f"g{n}", "fecha": "2026-11-02", "personal": "Jeremy", "tipo": tipo,
+                                                              "concepto": concepto, "efectivo": 100 + n}, token="tw")
+            self.assertEqual(st, 200, j)
+        st, j, _ = self.llamar("GET", "/api/v1/catalogos", token="tl")
+        self.assertEqual(st, 200)
+        self.assertIn("Mercancia", j["tipos"])                         # se respeta como ya está escrito en los datos
+        self.assertIn("Nómina", j["tipos"])                              # los tipos base siempre están
+        self.assertEqual(j["conceptos"]["Mercancia"], ["compras mercancías Aurrerá"])
+        self.assertEqual(j["personal"], ["Jeremy"])
+        self.assertEqual(self.llamar("GET", "/api/v1/catalogos")[0], 401)
 
     def test_api_solo_agrega(self):
         st, j, _ = self.llamar("POST", "/api/v1/ingresos", dict(CIERRE, id_origen="m1"), token="tw")

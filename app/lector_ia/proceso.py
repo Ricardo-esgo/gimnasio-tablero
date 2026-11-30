@@ -153,11 +153,25 @@ def obtener_lectura(grupo, almacen, zona, ejecutor, cache):
         return None, [], ("error", f"{type(e).__name__}: {e}")
 
 
-def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache=None, bolsa=(), previa=None):
+def combinar_lecturas(vieja, nueva):
+    """El autor mandó fotos nuevas para aclarar un cierre: las nuevas sustituyen a las del mismo tipo (libreta o sistema); lo demás se conserva."""
+    reemplaza = bool(nueva["libretas"] or nueva["sistemas"])
+    return {"fotos": vieja["fotos"] + nueva["fotos"],
+            "libretas": nueva["libretas"] or vieja["libretas"],
+            "sistemas": nueva["sistemas"] or vieja["sistemas"],
+            "comprobantes": vieja["comprobantes"] + nueva["comprobantes"],
+            "gastos": vieja["gastos"] + nueva["gastos"],
+            "dudas": nueva["dudas"] + ([] if reemplaza else vieja["dudas"]),
+            "explicacion": nueva.get("explicacion") or vieja.get("explicacion")}
+
+
+def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache=None, bolsa=(), previa=None, forzar_fechas=None, aclaraciones=()):
     """-> {reporte, tipo: cierre|comprobantes|otro|error|sin_lectura, cierres: [registro de la API + detalle], avisos}
 
     `bolsa`: avisos de pago de otros reportes (ver `comprobantes_sueltos`); se suman al cierre de su fecha y turno.
-    `previa`: resultado de `obtener_lectura` si ya se leyó."""
+    `previa`: resultado de `obtener_lectura` si ya se leyó.
+    `forzar_fechas`: {"foto_pantalla|foto_libreta": fecha} que el autor aclaró. `aclaraciones`: frases del autor que se anotan en las observaciones
+    de los cierres que no quedaron verdes."""
     zona = reglas.zona
     turno, origen_turno = reglas.turno(grupo)
     base = {"reporte": grupo["id"], "chat_id": grupo["chat_id"], "turno": turno, "origen_turno": origen_turno, "dueno": grupo["dueno"],
@@ -199,7 +213,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
             avisos_turno[clave] = f"El nombre de la libreta («{nombre}») no se reconoció; el turno salió de {'la marca J/R' if origen_turno == 'prefijo' else 'quién lo mandó'}."
         return turno
 
-    candidatos = FE.cierres_del_reporte(pantallas, libretas, llegada, turno_del_cierre)
+    candidatos = FE.cierres_del_reporte(pantallas, libretas, llegada, turno_del_cierre, forzar_fechas)
     for c in candidatos:
         clave = (c["pantalla"], c["libreta"])
         c["origen_turno"] = origenes.get(clave, origen_turno)
@@ -221,6 +235,7 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
             cifras["observaciones"] = (cifras["observaciones"] + " Comprobantes de pago de otros mensajes sumados a este cierre: "
                                        + ", ".join(f"{x['monto']:,.0f}" for x in sueltos) + ".").strip()
         c.update(cifras)
+        c["rojos_cifras"] = c.pop("motivos_rojo")
         c["total"] = sum(cifras[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico"))      # el excedente no es parte del monto del cierre
         c["estado_cifras"], c["obs_cifras"] = cifras["estado"], cifras["observaciones"]
     FE.marcar_repetidos(candidatos, existentes)
@@ -229,12 +244,15 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
     for n, c in enumerate(candidatos, 1):
         estado = c["estado"] if c["estado"] == "rechazado" else max(c["estado"], c["estado_cifras"], key=PEOR.get)
         obs = " ".join(x for x in (c["obs_cifras"], c["observaciones"] if c["observaciones"] != c["obs_cifras"] else "") if x)
+        if estado != "verde" and aclaraciones:
+            obs = (obs + " " + " ".join(aclaraciones)).strip()
         id_origen = "tg:" + hashlib.sha1(f"{grupo['chat_id']}|{grupo['id']}|{c['pantalla']}|{c['libreta']}".encode()).hexdigest()[:12]
         fotos = [f for f in (c["pantalla"], c["libreta"]) if f] + list((por_foto_s.get(c["pantalla"]) or {}).get("fotos_unidas", [])[1:])
         c["registro"] = {"tabla": "ingresos", "id_origen": id_origen, "fecha": str(c["fecha"]), "turno": c["turno"], "personal": autor,
                          **{k: c[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico", "excedente")},
                          "estado": "rojo" if estado == "rechazado" else estado, "observaciones": obs,
                          "fuente": {"chat_id": grupo["chat_id"], "mensajes": base["mensajes"], "fotos": fotos}}
+        c["motivos_rojo"] = c["rojos_cifras"] + c["motivos_rojo"]
         c["estado_final"], c["n"] = estado, n
-        base["cierres"].append({k: (str(v) if k == "fecha" else v) for k, v in c.items() if k not in ("dudas",)})
+        base["cierres"].append({k: (str(v) if k == "fecha" else v) for k, v in c.items() if k not in ("dudas", "rojos_cifras")})
     return {**base, "tipo": "cierre", "lectura": lectura}
