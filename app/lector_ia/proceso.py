@@ -3,6 +3,7 @@
   reporte -> lectura de Claude (con caché) -> fecha de cada cierre (lector_tg/fechas.py) -> cifras (conciliar.py) -> un cierre por
   fecha y turno -> registro `ingresos` (id_origen estable: si se reprocesa, la API responde «sin_cambios»).
 """
+import datetime
 import hashlib
 import json
 import os
@@ -73,38 +74,124 @@ def _montos_libreta(l):
     return [sum(x["monto"] for x in l["lineas"])] + escritos
 
 
-def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache=None):
-    """-> {reporte, tipo: cierre|comprobantes|otro|error, cierres: [registro de la API + detalle], avisos}"""
+def _clave_lineas(libreta):
+    return sorted((l["monto"], l["categoria"]) for l in libreta["lineas"])
+
+
+def sin_libretas_repetidas(libretas):
+    """Dos fotos de la misma hoja (mismas líneas) con cifras escritas distintas son la misma libreta corregida: se queda la última.
+    -> (libretas, avisos)"""
+    avisos, salida = [], []
+    for l in libretas:
+        previa = next((x for x in salida if x["lineas"] and _clave_lineas(x) == _clave_lineas(l)), None)
+        if previa is None:
+            salida.append(l)
+            continue
+        salida[salida.index(previa)] = l
+        if previa["escrito"] != l["escrito"]:
+            avisos.append(f"La hoja de la libreta se fotografió dos veces con cifras escritas distintas (total {previa['escrito']['total']} y "
+                          f"{l['escrito']['total']}); se tomó la última foto, que es la corrección.")
+    return salida, avisos
+
+
+def unir_pantallas(pantallas_lectura, libretas):
+    """Una libreta y varias pantallas del sistema cuya suma da el monto de la libreta: caja reabierta en el mismo turno, es UN cierre con la
+    suma. -> (sistemas, avisos)"""
+    if len(libretas) != 1 or len(pantallas_lectura) < 2:
+        return pantallas_lectura, []
+    l = libretas[0]
+    esc = l["escrito"]
+    montos = [sum(x["monto"] for x in l["lineas"])]
+    if esc["productos"] is not None and esc["membresias"] is not None:
+        montos.append(esc["productos"] + esc["membresias"])
+    total = sum(s["total"] or 0 for s in pantallas_lectura)
+    if any(abs((s["total"] or 0) - m) <= 30 for s in pantallas_lectura for m in montos):
+        return pantallas_lectura, []                      # alguna pantalla sola ya corresponde a la libreta: no se une
+    if not any(abs(total - m) <= 1 for m in montos):
+        return pantallas_lectura, []
+    primera = pantallas_lectura[0]
+    unida = {**primera, "total": total, "renglones": [r for s in pantallas_lectura for r in s["renglones"]],
+             "morralla": max((s["morralla"] for s in pantallas_lectura if s["morralla"] is not None), default=None),
+             "fecha": next((s["fecha"] for s in pantallas_lectura if s["fecha"]), None),
+             "fotos_unidas": [s["foto"] for s in pantallas_lectura]}
+    return [unida], [f"Hubo {len(pantallas_lectura)} pantallas del sistema en el mismo turno ("
+                     + " y ".join(f"{s['total']:g}" for s in pantallas_lectura) + f"): se sumaron como un solo cierre de {total:g} (caja reabierta)."]
+
+
+def turno_por_horario(local):
+    """(fecha, turno) del horario de un aviso de pago: M de 6:00 a 15:00 y V de 15:00 a 23:00; de 23:00 a 6:00 cuenta como V del día anterior
+    (a partir de las 23:00 y hasta la medianoche, del mismo día)."""
+    hora = local.hour + local.minute / 60
+    if 6 <= hora < 15:
+        return local.date(), "M"
+    if hora >= 15:
+        return local.date(), "V"
+    return local.date() - datetime.timedelta(days=1), "V"
+
+
+def comprobantes_sueltos(grupo, lectura, zona):
+    """Avisos de pago de un reporte que no es cierre -> [{monto, fecha, turno, foto}] con el cierre al que pertenecen (por la hora del mensaje)."""
+    por_foto = {os.path.basename(m["foto"]): m for m in grupo["mensajes"] if m["foto"]}
+    salida = []
+    for c in lectura["comprobantes"]:
+        m = por_foto.get(c["foto"]) or grupo["mensajes"][0]
+        fecha, turno = turno_por_horario(GR._utc(m["enviado_utc"]).astimezone(zona))
+        salida.append({"monto": c["monto"], "fecha": fecha, "turno": turno, "foto": c["foto"], "detalle": c.get("detalle", "")})
+    return salida
+
+
+def obtener_lectura(grupo, almacen, zona, ejecutor, cache):
+    """-> (lectura | None, avisos, error | None). Lee con Claude (o de la caché) las fotos del reporte."""
+    try:
+        lectura, avisos = leer(grupo, almacen, zona, ejecutor, cache)
+        return lectura, avisos, None
+    except SinLectura as e:
+        return None, [], ("sin_lectura", str(e))
+    except ErrorLectura as e:
+        return None, [], ("error", str(e))
+    except Exception as e:           # un reporte con problemas no debe detener a los demás
+        return None, [], ("error", f"{type(e).__name__}: {e}")
+
+
+def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache=None, bolsa=(), previa=None):
+    """-> {reporte, tipo: cierre|comprobantes|otro|error|sin_lectura, cierres: [registro de la API + detalle], avisos}
+
+    `bolsa`: avisos de pago de otros reportes (ver `comprobantes_sueltos`); se suman al cierre de su fecha y turno.
+    `previa`: resultado de `obtener_lectura` si ya se leyó."""
     zona = reglas.zona
     turno, origen_turno = reglas.turno(grupo)
     base = {"reporte": grupo["id"], "chat_id": grupo["chat_id"], "turno": turno, "origen_turno": origen_turno, "dueno": grupo["dueno"],
             "mensajes": [m["message_id"] for m in grupo["mensajes"]], "cierres": [], "avisos": []}
-    try:
-        lectura, avisos = leer(grupo, almacen, zona, ejecutor, cache)
-    except SinLectura as e:
-        return {**base, "tipo": "sin_lectura", "avisos": [str(e)]}
-    except ErrorLectura as e:
-        return {**base, "tipo": "error", "avisos": [str(e)]}
-    except Exception as e:           # un reporte con problemas no debe detener a los demás
-        return {**base, "tipo": "error", "avisos": [f"{type(e).__name__}: {e}"]}
+    lectura, avisos, error = previa or obtener_lectura(grupo, almacen, zona, ejecutor, cache)
+    if error:
+        return {**base, "tipo": error[0], "avisos": [error[1]]}
     base["avisos"] += avisos
     if lectura is None:
         return {**base, "tipo": "otro"}
-    pantallas = [{"foto": s["foto"], "fecha": s["fecha"], "montos": _montos_pantalla(s)} for s in lectura["sistemas"]]
-    libretas = [{"foto": l["foto"], "fecha": l["fecha"], "montos": _montos_libreta(l)} for l in lectura["libretas"]]
+    libretas_l, av_lib = sin_libretas_repetidas(lectura["libretas"])
+    sistemas_l, av_sis = unir_pantallas(lectura["sistemas"], libretas_l)
+    pantallas = [{"foto": s["foto"], "fecha": s["fecha"], "montos": _montos_pantalla(s)} for s in sistemas_l]
+    libretas = [{"foto": l["foto"], "fecha": l["fecha"], "montos": _montos_libreta(l)} for l in libretas_l]
     if not pantallas and not libretas:
         return {**base, "tipo": "comprobantes" if lectura["comprobantes"] else "otro", "lectura": lectura}
 
     llegada = GR._utc(grupo["mensajes"][0]["enviado_utc"]).astimezone(zona).replace(tzinfo=None)
     candidatos = FE.cierres_del_reporte(pantallas, libretas, llegada, turno)
-    por_foto_l = {l["foto"]: l for l in lectura["libretas"]}
-    por_foto_s = {s["foto"]: s for s in lectura["sistemas"]}
+    por_foto_l = {l["foto"]: l for l in libretas_l}
+    por_foto_s = {s["foto"]: s for s in sistemas_l}
     for c in candidatos:
-        otras = list(c["dudas"]) + (lectura["dudas"] if len(candidatos) == 1 else [])
-        comprobantes = lectura["comprobantes"] if len(candidatos) == 1 else []
+        otras = list(c["dudas"]) + av_lib + av_sis + (lectura["dudas"] if len(candidatos) == 1 else [])
+        comprobantes = list(lectura["comprobantes"]) if len(candidatos) == 1 else []
         if len(candidatos) > 1 and lectura["comprobantes"]:
             otras.append("El reporte trae varios cierres y comprobantes de pago: los comprobantes no se asignaron a ninguno; revisa el electrónico.")
+        sueltos = [x for x in bolsa if not x.get("usado") and x["fecha"] == c["fecha"] and x["turno"] == turno]
+        for x in sueltos:
+            x["usado"] = True
+            comprobantes.append({"monto": x["monto"]})
         cifras = CC.conciliar(por_foto_l.get(c["libreta"]), por_foto_s.get(c["pantalla"]), comprobantes, otras)
+        if sueltos:
+            cifras["observaciones"] = (cifras["observaciones"] + " Comprobantes de pago de otros mensajes sumados a este cierre: "
+                                       + ", ".join(f"{x['monto']:,.0f}" for x in sueltos) + ".").strip()
         c.update(cifras)
         c["total"] = sum(cifras[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico"))      # el excedente no es parte del monto del cierre
         c["estado_cifras"], c["obs_cifras"] = cifras["estado"], cifras["observaciones"]
@@ -115,10 +202,11 @@ def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache
         estado = c["estado"] if c["estado"] == "rechazado" else max(c["estado"], c["estado_cifras"], key=PEOR.get)
         obs = " ".join(x for x in (c["obs_cifras"], c["observaciones"] if c["observaciones"] != c["obs_cifras"] else "") if x)
         id_origen = "tg:" + hashlib.sha1(f"{grupo['chat_id']}|{grupo['id']}|{c['pantalla']}|{c['libreta']}".encode()).hexdigest()[:12]
+        fotos = [f for f in (c["pantalla"], c["libreta"]) if f] + list((por_foto_s.get(c["pantalla"]) or {}).get("fotos_unidas", [])[1:])
         c["registro"] = {"tabla": "ingresos", "id_origen": id_origen, "fecha": str(c["fecha"]), "turno": turno, "personal": autor,
                          **{k: c[k] for k in ("mem_efectivo", "mem_electronico", "mer_efectivo", "mer_electronico", "excedente")},
                          "estado": "rojo" if estado == "rechazado" else estado, "observaciones": obs,
-                         "fuente": {"chat_id": grupo["chat_id"], "mensajes": base["mensajes"], "fotos": [f for f in (c["pantalla"], c["libreta"]) if f]}}
+                         "fuente": {"chat_id": grupo["chat_id"], "mensajes": base["mensajes"], "fotos": fotos}}
         c["estado_final"], c["n"] = estado, n
         base["cierres"].append({k: (str(v) if k == "fecha" else v) for k, v in c.items() if k not in ("dudas",)})
     return {**base, "tipo": "cierre", "lectura": lectura}

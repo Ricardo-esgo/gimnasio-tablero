@@ -95,14 +95,24 @@ def principal(argv=None):
         if "cierre" not in c["tipos"]:
             continue
         filas = con.execute("SELECT * FROM mensajes WHERE chat_id=? ORDER BY enviado_utc, message_id", (chat_id,)).fetchall()
-        for g in GR.agrupar(filas, reglas.ventana_seg):
-            if a.desde and GR._utc(g["mensajes"][0]["enviado_utc"]).date().isoformat() < a.desde:
-                continue
-            if not any(m["adjunto"] == "photo" for m in g["mensajes"]):
-                continue
-            if a.limite and len(resultados) >= a.limite:
-                break
-            r = PR.procesar_reporte(g, al, reglas, ejecutor, existentes, cache)
+        grupos = [g for g in GR.agrupar(filas, reglas.ventana_seg)
+                  if any(m["adjunto"] == "photo" for m in g["mensajes"])
+                  and not (a.desde and GR._utc(g["mensajes"][0]["enviado_utc"]).date().isoformat() < a.desde)]
+        if a.limite:
+            grupos = grupos[:a.limite]
+        # 1.ª pasada: leer todos los reportes (los avisos de pago hay que conocerlos antes de cerrar la cuenta de cada turno)
+        lecturas = {}
+        for i, g in enumerate(grupos, 1):
+            lecturas[g["id"]] = PR.obtener_lectura(g, al, reglas.zona, ejecutor, cache)
+            print(f"leído {i}/{len(grupos)} (reporte #{g['id']})", file=sys.stderr, flush=True)
+        bolsa = []
+        for g in grupos:
+            lectura, _, error = lecturas[g["id"]]
+            if lectura and not lectura["libretas"] and not lectura["sistemas"]:
+                bolsa += PR.comprobantes_sueltos(g, lectura, reglas.zona)
+        # 2.ª pasada: cuentas
+        for g in grupos:
+            r = PR.procesar_reporte(g, al, reglas, ejecutor, existentes, cache, bolsa, previa=lecturas[g["id"]])
             existentes += [(c2["registro"]["fecha"], c2["registro"]["turno"], c2["total"]) for c2 in r["cierres"] if c2["estado_final"] != "rechazado"]
             resultados.append(r)
             for c2 in r["cierres"]:
@@ -111,6 +121,9 @@ def principal(argv=None):
                       f"mem {reg['mem_efectivo']:g}+{reg['mem_electronico']:g}  mer {reg['mer_efectivo']:g}+{reg['mer_electronico']:g}  exc {reg['excedente']:g}")
             if not r["cierres"]:
                 print(f"reporte #{r['reporte']:<4} {r['tipo']}" + (f": {r['avisos'][0]}" if r["avisos"] else ""))
+        sin_usar = [x for x in bolsa if not x.get("usado")]
+        for x in sin_usar:
+            print(f"AVISO: comprobante de {x['monto']:,.0f} ({x['fecha']} {x['turno']}) sin cierre al que asignarlo")
     resumen = collections.Counter(r["tipo"] for r in resultados)
     print("-- reportes:", dict(resumen))
     if a.contra:

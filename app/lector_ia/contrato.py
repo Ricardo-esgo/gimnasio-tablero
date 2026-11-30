@@ -30,6 +30,11 @@ Tipos de foto:
 - gasto: ticket, nota o transferencia que paga un gasto (no un ingreso).
 - otra: cualquier otra cosa.
 
+En la libreta, además: si la persona anotó con palabras cuánto se pagó por transferencia o tarjeta («23 transf.», «133 + 23 transferencias», «815 transferencias»),
+copia ESE monto en "electronico_escrito" (solo el monto de lo electrónico, no el de efectivo); si anotó que faltó o sobró dinero («Jeremy faltó $120»,
+«sobran 20»), ponlo en "ajuste_efectivo" como {"monto": 120, "tipo": "faltante"} (o "sobrante"). Si no hay, deja ambos en null. Los renglones de
+la tabla de ventas del sistema van en "renglones" como lista de números, uno por renglón y tal cual aparecen (columna Total).
+
 Fechas: escribe AAAA-MM-DD solo si la fecha se ve en la foto (libreta o reloj de Windows; el año suele ser 2026); si no, null.
 Montos: números sin $ ni comas. Los mensajes de texto del reporte te llegan abajo: si corrigen una cifra ("es 484") anótalo en "dudas".
 
@@ -44,6 +49,7 @@ Responde SOLO con un JSON válido, sin texto antes ni después, con esta forma e
   "libretas": [{"foto": "archivo.jpg", "fecha": null, "fondo": 600,
                 "lineas": [{"monto": 110, "detalle": "Juan Cárdenas", "categoria": "membresia|producto", "electronico": false, "marca": ""}],
                 "escrito": {"productos": null, "membresias": null, "total": null},
+                "electronico_escrito": null, "ajuste_efectivo": null,
                 "gastos_fondo": [{"monto": 15, "concepto": "agua"}], "adeudos": [{"monto": 110, "detalle": "debe Elizabeth"}]}],
   "sistemas": [{"foto": "archivo.jpg", "fecha": null, "no_ventas": null, "renglones": [], "total": null, "pago_transfer": null,
                 "pago_efectivo": null, "pago_tarjetas": null, "morralla": null, "fondo_caja": null}],
@@ -93,6 +99,18 @@ def _fecha(valor, campo, errores):
         return valor
     errores.append(f"{campo}: «{valor}» no es una fecha AAAA-MM-DD")
     return None
+
+
+def _ajuste(valor, campo, errores):
+    """Faltante (+) o sobrante (−) anotado en la libreta. Acepta {"monto", "tipo"} o un número ya normalizado."""
+    if valor in (None, "", {}):
+        return None
+    if isinstance(valor, dict):
+        monto = _num(valor.get("monto"), campo, errores)
+        if monto is None:
+            return None
+        return -abs(monto) if str(valor.get("tipo") or "").lower().startswith("sobr") else abs(monto)
+    return _num(valor, campo, errores)
 
 
 def _renglones(valor, i, errores):
@@ -145,6 +163,8 @@ def _validar(crudo, nombres_fotos):
         libretas.append({"foto": l.get("foto"), "fecha": _fecha(l.get("fecha"), f"libretas[{i}].fecha", errores),
                          "fondo": _num(l.get("fondo"), f"libretas[{i}].fondo", errores), "lineas": lineas,
                          "escrito": {k: _num(esc.get(k), f"libretas[{i}].escrito.{k}", errores) for k in ("productos", "membresias", "total")},
+                         "electronico_escrito": _num(l.get("electronico_escrito"), f"libretas[{i}].electronico_escrito", errores),
+                         "ajuste_efectivo": _ajuste(l.get("ajuste_efectivo"), f"libretas[{i}].ajuste_efectivo", errores),
                          "gastos_fondo": [{"monto": abs(_num(g.get("monto"), f"libretas[{i}].gastos_fondo", errores, True) or 0), "concepto": g.get("concepto") or ""}
                                           for g in l.get("gastos_fondo") or []],
                          "adeudos": [{"monto": _num(a.get("monto"), f"libretas[{i}].adeudos", errores), "detalle": a.get("detalle") or ""}

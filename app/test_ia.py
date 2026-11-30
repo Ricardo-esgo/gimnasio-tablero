@@ -280,6 +280,96 @@ class Proceso(unittest.TestCase):
         self.assertEqual((r["tipo"], r["cierres"]), ("comprobantes", []))
 
 
+def sis(total, morralla, renglones=(), foto="s.jpg"):
+    return {"foto": foto, "fecha": None, "total": total, "morralla": morralla, "renglones": list(renglones)}
+
+
+class ConciliarNoviembre(unittest.TestCase):
+    """Casos reales de la lectura de noviembre contra lo que se había capturado a mano."""
+
+    def test_morralla_con_el_total_completo_es_error_de_captura(self):
+        # 6-nov V: transferencias de 35 marcadas en la libreta, morralla = total del sistema (329): no es excedente
+        lib = libreta([linea(110, "membresia"), linea(50, "membresia"), linea(50, "membresia"), linea(50, "membresia"), linea(4, "producto"),
+                       linea(30, "producto"), linea(15, "producto", True), linea(20, "producto", True)], {"productos": 69, "membresias": 260, "total": 294})
+        r = CC.conciliar(lib, sis(329, 329))
+        self.assertEqual(r["excedente"], 0)
+        self.assertEqual((r["mer_electronico"], r["mem_efectivo"]), (35, 260))
+        self.assertIn("error de captura", r["observaciones"])
+
+    def test_libreta_manda_cuando_el_sistema_no_capturo_una_venta(self):
+        # 9-nov V: el sistema marca 272, la libreta y la morralla dicen 382 (faltó capturar una membresía de 110)
+        lib = libreta([linea(110, "membresia")] * 3 + [linea(4, "producto"), linea(48, "producto")], {"productos": 52, "membresias": 330, "total": 382})
+        r = CC.conciliar(lib, sis(272, 382, [110, 110, 4, 48]))
+        self.assertEqual((r["mem_efectivo"], r["mer_efectivo"], r["excedente"]), (330, 52, 0))
+        self.assertEqual(r["estado"], "amarillo")
+        self.assertIn("se registró la libreta", r["observaciones"])
+
+    def test_electronico_escrito_en_la_libreta(self):
+        # 18-nov V: «23 transf.» sin marcar líneas; total del sistema 428, declarado 405
+        lib = libreta([linea(110, "membresia")] * 3 + [linea(50, "membresia"), linea(4, "producto"), linea(20, "producto"), linea(20, "producto"), linea(4, "producto")],
+                      {"productos": 48, "membresias": 380, "total": 405})
+        lib["electronico_escrito"] = 23
+        r = CC.conciliar(lib, sis(428, 405))
+        self.assertEqual((r["mer_electronico"], r["mer_efectivo"], r["excedente"]), (23, 25, 0))
+
+    def test_faltante_anotado_por_escrito(self):
+        lib = libreta([linea(110, "membresia")])
+        lib["ajuste_efectivo"] = 120
+        r = CC.conciliar(lib, sis(110, 110))
+        self.assertEqual(r["excedente"], -120)
+        self.assertEqual(r["estado"], "amarillo")
+
+    def test_comprobantes_de_otro_mensaje_explican_el_electronico(self):
+        # 17-nov V: 340 + 400 por SPEI; declarado 491 contra total 1216 → sobran 15
+        lib = libreta([linea(340, "membresia"), linea(400, "membresia"), linea(110, "membresia"), linea(110, "membresia"), linea(46, "producto")],
+                      {"productos": 46, "membresias": 1170, "total": 491})
+        r = CC.conciliar(lib, sis(1216, 491), [{"monto": 340.0}, {"monto": 400.0}])
+        self.assertEqual((r["mem_electronico"], r["excedente"]), (740, 15))
+
+    def test_renglon_del_sistema_que_suma_varias_lineas(self):
+        mem, pro, _ = CC.clasificar_renglones([350, 350, 350, 19], [dict(monto=1050, categoria="membresia"), dict(monto=15, categoria="producto"), dict(monto=4, categoria="producto")])
+        self.assertEqual((mem, pro), (1050, 19))
+        mem, pro, _ = CC.clasificar_renglones([30], [dict(monto=15, categoria="producto"), dict(monto=15, categoria="producto")])
+        self.assertEqual((mem, pro), (0, 30))
+
+    def test_membresia_que_falta_en_la_libreta_se_toma_del_sistema(self):
+        lib = libreta([linea(110, "membresia")] * 3 + [linea(15, "producto"), linea(4, "producto"), linea(11, "producto"), linea(4, "producto")],
+                      {"productos": 34, "membresias": 330, "total": 484})
+        r = CC.conciliar(lib, sis(474, 854, [110, 110, 110, 110, 15, 11, 8]))
+        self.assertEqual((r["mem_efectivo"], r["mer_efectivo"]), (440, 34))
+        self.assertEqual(r["excedente"], 484 - 474)
+
+    def test_transferencia_pequena_es_de_mercancias_y_grande_de_membresias(self):
+        lib = libreta([linea(110, "membresia"), linea(30, "producto")])
+        self.assertEqual(CC.conciliar(lib, sis(140, 117), [{"monto": 23}])["mer_electronico"], 23)
+        self.assertEqual(CC.conciliar(lib, sis(140, 30), [{"monto": 110}])["mem_electronico"], 110)
+
+
+class ProcesoNoviembre(unittest.TestCase):
+    def test_libreta_repetida_con_correccion_se_queda_la_ultima(self):
+        a = libreta([linea(110, "membresia")], {"productos": 0, "membresias": 110, "total": 854}, foto="a.jpg")
+        b = libreta([linea(110, "membresia")], {"productos": 0, "membresias": 110, "total": 484}, foto="b.jpg")
+        libs, avisos = PR.sin_libretas_repetidas([a, b])
+        self.assertEqual([l["foto"] for l in libs], ["b.jpg"])
+        self.assertTrue(avisos)
+
+    def test_dos_pantallas_y_una_libreta_son_un_cierre(self):
+        lib = libreta([linea(400, "membresia"), linea(110, "membresia"), linea(27, "producto")], {"productos": 27, "membresias": 510, "total": 537})
+        unidas, avisos = PR.unir_pantallas([sis(400, 537, [400], "s1.jpg"), sis(137, 137, [110, 27], "s2.jpg")], [lib])
+        self.assertEqual(len(unidas), 1)
+        self.assertEqual((unidas[0]["total"], unidas[0]["morralla"]), (537, 537))
+        self.assertTrue(avisos)
+        # si una pantalla sola ya corresponde a la libreta no se unen
+        unidas, _ = PR.unir_pantallas([sis(537, 537, [], "s1.jpg"), sis(100, 100, [], "s2.jpg")], [lib])
+        self.assertEqual(len(unidas), 2)
+
+    def test_turno_por_horario_del_aviso_de_pago(self):
+        d = datetime.datetime
+        self.assertEqual(PR.turno_por_horario(d(2026, 11, 9, 6, 41)), (datetime.date(2026, 11, 9), "M"))
+        self.assertEqual(PR.turno_por_horario(d(2026, 11, 17, 19, 35)), (datetime.date(2026, 11, 17), "V"))
+        self.assertEqual(PR.turno_por_horario(d(2026, 11, 18, 1, 35)), (datetime.date(2026, 11, 17), "V"))
+
+
 class Comparacion(unittest.TestCase):
     def test_referencia_y_comparar(self):
         import openpyxl
