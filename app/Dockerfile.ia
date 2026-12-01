@@ -19,8 +19,9 @@ WORKDIR /app
 # openpyxl para los Excel y faster-whisper para entender las notas de voz (trae su propio ffmpeg dentro de PyAV; el modelo se baja la primera vez que arranca el lector y se guarda en /datos/lector_ia/whisper)
 # Versiones fijadas para que faster-whisper 1.1.1 funcione:
 #  - requests y huggingface_hub<1.0: faster-whisper importa `requests` y las versiones nuevas de huggingface_hub ya no lo traen.
-#  - av>=14,<15: faster-whisper llama a av.open(..., metadata_errors=...), que las versiones nuevas de PyAV (19) ya no aceptan.
-RUN pip install --no-cache-dir openpyxl==3.1.5 faster-whisper==1.1.1 requests "huggingface_hub<1.0" "av>=14,<15"
+#  - av>=13,<15 (solo ruedas ya compiladas): faster-whisper llama a av.open(..., metadata_errors=...), que PyAV 19 ya no acepta; y PyAV 14.4.0 solo se
+#    publica como código fuente (pide compilarlo con ffmpeg y falla), por eso --only-binary=av: pip toma la versión más nueva del rango que sí trae rueda.
+RUN pip install --no-cache-dir --only-binary=av openpyxl==3.1.5 faster-whisper==1.1.1 requests "huggingface_hub<1.0" "av>=13,<15"
 # Falla la compilación si Whisper no se puede importar (en vez de publicar una imagen sin voz), y deja a la vista qué versiones quedaron.
 RUN python -c "import faster_whisper, av; print('faster-whisper ok')" \
  && pip list 2>/dev/null | grep -i -E "^(av|faster-whisper|ctranslate2|huggingface-hub|tokenizers|onnxruntime|requests) "
