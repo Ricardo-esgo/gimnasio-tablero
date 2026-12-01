@@ -68,6 +68,8 @@ class Simulador:
                     sim.contador += 1
                     sim.enviados.append(datos)
                     return self._json({"ok": True, "result": {"message_id": 9000 + sim.contador, "chat": {"id": datos["chat_id"]}}})
+                if metodo in ("answerCallbackQuery", "editMessageText"):
+                    return self._json({"ok": True, "result": True})
                 return self._json({"ok": False, "error_code": 404, "description": "no existe"}, 404)
 
         self.archivos_ids = {}
@@ -89,6 +91,22 @@ class Simulador:
         self.archivos[ruta] = contenido
         self.archivos_ids[file_id] = ruta
         return {"file_id": file_id, "width": 800, "height": 600, "file_size": len(contenido)}
+
+    def voz(self, chat, mid, file_id="voz1", usuario=(50, "Jeremy", "jeremy_g"), contenido=b"OGGDATA"):
+        ruta = f"voice/{file_id}.oga"
+        self.archivos[ruta] = contenido
+        self.archivos_ids[file_id] = ruta
+        u = self.mensaje(chat, mid, usuario=usuario)
+        u["message"]["voice"] = {"file_id": file_id, "duration": 4}
+        return u
+
+    def boton(self, chat, mid_bot, dato, usuario=(50, "Jeremy", "jeremy_g"), texto="¿qué fue?", etiquetas=None):
+        """Alguien pulsa un botón de un mensaje del bot."""
+        teclado = [[{"text": e, "callback_data": f"g1:concepto:{i}"} for i, e in enumerate(etiquetas or ["2 x agua", "Otro"])]]
+        u = {"update_id": self._nuevo_id(), "callback_query": {"id": f"cb{self._uid}", "from": {"id": usuario[0], "first_name": usuario[1]}, "data": dato,
+             "message": {"message_id": mid_bot, "chat": {"id": chat, "type": "supergroup"}, "text": texto, "reply_markup": {"inline_keyboard": teclado}}}}
+        self.updates.append(u)
+        return u
 
     def mensaje(self, chat, mid, texto="", cuando=None, usuario=(50, "Jeremy", "jeremy_g"), fotos=None, album=None, responde=None,
                 edicion=False, bot=False, tipo="supergroup"):
@@ -249,6 +267,17 @@ class Recepcion(Base):
         self.assertEqual(self.rec.al.purgar(30, ahora=AL.ahora_utc() + datetime.timedelta(days=60)), 1)
         self.assertEqual([f["message_id"] for f in self.filas()], [72])
         self.assertFalse(os.path.exists(ruta))
+
+
+class Voz(Base):
+    def test_una_nota_de_voz_se_descarga_como_ogg(self):
+        self.sim.voz(CIERRES, 70, "vozvoz70")
+        self.rec.ciclo(espera_larga=0)
+        (f,) = self.filas()
+        self.assertEqual((f["adjunto"], f["file_id"]), ("voice", "vozvoz70"))
+        self.assertTrue(f["foto"].endswith(".ogg"))
+        with open(self.rec.al.ruta_foto(f["foto"]), "rb") as a:
+            self.assertEqual(a.read(), b"OGGDATA")
 
 
 class Espacio(Base):
@@ -749,6 +778,39 @@ class Envio(Base):
         fila = self.rec.al.salida(n)
         self.assertTrue(fila["enviado_utc"])
         self.assertIsNotNone(fila["message_id_enviado"])
+
+    def test_los_botones_salen_bajo_el_mensaje(self):
+        alias = self.rec.chats[OPERACIONES]["alias"]
+        self.rec.al.encolar_salida(alias, "¿qué fue?", botones=[[["2 x agua", "g1:concepto:0"], ["Otro", "g1:concepto:1"]]], solo_usuario=50)
+        self.rec.vaciar_salida()
+        teclado = self.sim.enviados[0]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(teclado, [[{"text": "2 x agua", "callback_data": "g1:concepto:0"}, {"text": "Otro", "callback_data": "g1:concepto:1"}]])
+
+    def test_un_boton_pulsado_se_guarda_se_contesta_y_deja_la_eleccion(self):
+        alias = self.rec.chats[OPERACIONES]["alias"]
+        self.rec.al.encolar_salida(alias, "¿qué fue?", botones=[[["2 x agua", "g1:concepto:0"]]], solo_usuario=50)
+        self.rec.vaciar_salida()
+        mid = self.rec.al.con.execute("SELECT message_id_enviado FROM salida").fetchone()[0]
+        self.sim.boton(OPERACIONES, mid, "g1:concepto:0", etiquetas=["2 x agua", "Otro"])
+        self.rec.ciclo(espera_larga=0)
+        (p,) = self.rec.al.pulsaciones_nuevas(OPERACIONES, [mid])
+        self.assertEqual((p["dato"], p["etiqueta"], p["usuario_id"]), ("g1:concepto:0", "2 x agua", 50))
+        metodos = [m for m, _ in self.sim.peticiones]
+        self.assertIn("answerCallbackQuery", metodos)
+        edicion = next(d for m, d in self.sim.peticiones if m == "editMessageText")
+        self.assertEqual((edicion["message_id"], edicion["text"], edicion["reply_markup"]), (mid, "¿qué fue?\n✔ 2 x agua", {"inline_keyboard": []}))
+
+    def test_el_boton_de_otra_persona_no_se_guarda(self):
+        alias = self.rec.chats[OPERACIONES]["alias"]
+        self.rec.al.encolar_salida(alias, "¿qué fue?", botones=[[["2 x agua", "g1:concepto:0"]]], solo_usuario=50)
+        self.rec.vaciar_salida()
+        mid = self.rec.al.con.execute("SELECT message_id_enviado FROM salida").fetchone()[0]
+        self.sim.boton(OPERACIONES, mid, "g1:concepto:0", usuario=(77, "Otra", "otra_g"))
+        self.rec.ciclo(espera_larga=0)
+        self.assertEqual(self.rec.al.pulsaciones_nuevas(OPERACIONES, [mid]), [])
+        aviso = next(d for m, d in self.sim.peticiones if m == "answerCallbackQuery")
+        self.assertIn("otra persona", aviso["text"])
+        self.assertNotIn("editMessageText", [m for m, _ in self.sim.peticiones])
 
     def test_no_escribe_en_chats_no_permitidos(self):
         with self.assertRaises(ValueError):

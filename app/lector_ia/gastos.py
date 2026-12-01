@@ -1,13 +1,16 @@
-"""Gastos con el bot de Telegram.
+"""Gastos con el bot de Telegram. Tres caminos, todos sin esperas: el bot responde en cuanto llega el mensaje.
 
-Dos formas de avisar un gasto:
-  A) escribir «@gasto» (con o sin datos: «@gasto 350 zorro efectivo»): el bot pregunta lo que falte, de a una cosa por mensaje y con opciones numeradas;
-  B) mandar la foto de un ticket (en el grupo de operaciones, o en cualquier grupo con el pie «@gasto»): Claude lee fecha, tienda, artículos, total y
-     forma de pago, propone tipo y concepto («Mercancía» / «compras mercancías Aurrerá») y el bot pregunta SOLO lo que falte o lo dudoso.
+  1. FOTO de un ticket en el chat de operaciones (las fotos del chat de cierres solo se leen como cierres): Claude lee fecha, tienda, total y forma de pago
+     y propone tipo y concepto con lo que ya hay en la base. Se registra de una vez si todo está claro; si no, el bot pregunta SOLO lo que falte
+     (monto, tipo, concepto). Sin fecha en el ticket se usa la del mensaje; sin forma de pago, efectivo.
+  2. «@gasto» (solo): formulario corto. Tipo Insumos, efectivo, fecha del mensaje; botones para el concepto («2 x agua», «1 x agua», «papel de baño», «Otro»)
+     y el autor escribe el monto. Estado verde.
+  3. «@gasto detalle»: tipo con botones (los de la base), concepto escrito, forma de pago con botones (efectivo, tarjeta, transferencia) y monto escrito.
+     Estado verde. (Cualquier otro texto después de «@gasto», como «@gasto 350 zorro efectivo», lo interpreta Claude y se pregunta lo que falte.)
 
-Las preguntas se hacen respondiendo al mensaje del autor y mencionándolo; el autor contesta con el número de la opción o escribiendo. El gasto queda a nombre
-de quien mandó el mensaje. Plazos de cada pregunta (igual que las aclaraciones de los cierres): recordatorio a los 20 min; a los 40 min sin respuesta se
-registra con lo que hay, en rojo y con la nota de lo que faltó (si falta el monto no se puede registrar: se avisa en operaciones).
+Los botones salen bajo el mensaje del bot y solo valen para quien mandó el gasto (también se puede contestar escribiendo). Las preguntas se hacen respondiendo
+al mensaje del autor y mencionándolo. El gasto queda a nombre de quien lo mandó. Plazos (igual que las aclaraciones de los cierres): recordatorio a los 20 min;
+a los 40 min sin respuesta se registra con lo que hay, en amarillo y con la nota de lo que faltó (sin monto no se puede registrar: se avisa en operaciones).
 Las opciones salen de los valores que ya hay en la tabla de gastos (GET /api/v1/catalogos) más los tipos base.
 """
 import datetime
@@ -25,10 +28,13 @@ from .ejecutor import ErrorLectura
 
 DISPARADOR = re.compile(r"^\s*[@/]gasto(?:@\w+)?\b[\s:,.\-]*(.*)$", re.I | re.S)
 TIPOS_BASE = ("Insumos", "Mercancía", "Nómina", "Renta", "Servicios", "Expansión")
-ORDEN = ("monto", "tipo", "concepto", "pago", "fecha")
+ORDENES = {"rapido": ("concepto", "monto"), "detalle": ("tipo", "concepto", "pago", "monto"),
+           "foto": ("monto", "tipo", "concepto"), "libre": ("monto", "tipo", "concepto")}      # qué se pregunta en cada camino, en este orden
+RAPIDOS = ("2 x agua", "1 x agua", "papel de baño")           # botones de «@gasto» (cambian con GASTO_RAPIDOS)
+OTRO = "Otro"
 RECORDATORIO_MIN = 20
 VENCE_MIN = 40
-QUIETUD_SEG = 20                  # el mensaje (y su foto) ya terminaron de llegar
+QUIETUD_SEG = 4                   # unos segundos para que un mensaje editado o escrito en dos partes termine de llegar
 MAX_OPCIONES = 8
 DIAS_ATRAS = 90                   # una fecha más vieja que esto se pregunta de nuevo
 VUELTAS_CATALOGO_SEG = 600
@@ -192,6 +198,7 @@ class Gastos:
         self.v = vivo
         self.al, self.chats, self.reglas, self.ejecutor, self.api = vivo.al, vivo.chats, vivo.reglas, vivo.ejecutor, vivo.api
         self._cat = None, None
+        self.rapidos = tuple(getattr(vivo, "gasto_rapidos", None) or RAPIDOS)
 
     # ----- catálogo
     def catalogo(self, ahora):
@@ -237,7 +244,11 @@ class Gastos:
             for m in self.al.con.execute("SELECT * FROM mensajes WHERE chat_id=? AND procesado=0 AND enviado_utc>=? ORDER BY enviado_utc, message_id", (chat_id, desde)).fetchall():
                 disp = DISPARADOR.match(m["texto"] or "")
                 es_foto = m["adjunto"] == "photo"
-                if not (disp or (es_foto and solo_gasto)):
+                if es_foto and not solo_gasto:                                     # en el chat de cierres toda foto es de un cierre; un gasto va en operaciones
+                    if disp:
+                        self._redirigir(chat_id, m, ahora)
+                    continue
+                if not (disp or (es_foto and solo_gasto)) or self.v.voz_pendiente(m):
                     continue
                 if max(m["recibido_utc"], m["editado_utc"] or "") > corte:
                     continue
@@ -254,6 +265,17 @@ class Gastos:
                 except Exception as e:                                             # un gasto con problemas no detiene a los demás
                     self.v_log(f"ERROR inesperado con el gasto #{m['message_id']}: {type(e).__name__}: {e}")
                     self._fallo_lectura(m, ahora, f"{type(e).__name__}: {e}")
+
+    def _redirigir(self, chat_id, m, ahora):
+        """Alguien mandó la foto de un gasto al chat de cierres: se le avisa una vez y esa foto no se lee como cierre."""
+        if self.al.aclaracion(chat_id, f"g{m['message_id']}"):
+            return
+        nombre = (m["usuario"] or "").split()
+        autor = {"id": m["usuario_id"], "nombre": nombre[0] if nombre else "", "username": m["username"]}
+        self.v.decir(chat_id, "las fotos de gastos se mandan al chat de operaciones; aquí solo se leen los cierres. Mándala allá, por favor.", autor, m["message_id"])
+        self.al.aclaracion_guardar(chat_id, f"g{m['message_id']}", "cerrada", 0, {"redirigido": True}, ahora)
+        self.al.marcar_procesados([m])
+        self.v_log(f"Foto #{m['message_id']} con «@gasto» en el chat de cierres: se pidió mandarla a operaciones.")
 
     def v_log(self, msg):
         from .vivo import log
@@ -278,8 +300,12 @@ class Gastos:
     def _arrancar(self, c, m, disp, ahora):
         cat, hoy = self.catalogo(ahora), self._hoy(ahora)
         lec = None
+        resto = (disp.group(1) if disp else "").strip() if m["adjunto"] != "photo" else ""
+        modo = "foto" if m["adjunto"] == "photo" else "rapido" if not resto else "detalle" if _norm(resto) in ("detalle", "detalles") else "libre"
         try:
-            if m["adjunto"] == "photo":
+            if modo in ("rapido", "detalle"):
+                lec = validar_lectura({}, cat["tipos"], hoy)                       # el formulario no necesita a Claude
+            elif m["adjunto"] == "photo":
                 if not m["foto"]:
                     self.al.marcar_procesados([m])
                     self.v_log(f"Gasto #{m['message_id']}: la foto no está disponible ({m['foto_error']}); se ignora.")
@@ -290,8 +316,7 @@ class Gastos:
                                                 [(os.path.basename(m["foto"]), self.al.ruta_foto(m["foto"]))])
                 lec = validar_lectura(crudo, cat["tipos"], hoy)
             else:
-                resto = disp.group(1).strip()
-                lec = validar_lectura(self.ejecutor.preguntar(prompt_texto(cat, hoy, resto)), cat["tipos"], hoy) if resto and hasattr(self.ejecutor, "preguntar") \
+                lec = validar_lectura(self.ejecutor.preguntar(prompt_texto(cat, hoy, resto)), cat["tipos"], hoy) if hasattr(self.ejecutor, "preguntar") \
                     else validar_lectura({}, cat["tipos"], hoy)
         except ErrorLectura as e:
             self._fallo_lectura(m, ahora, str(e) or "Claude no respondió")
@@ -302,12 +327,25 @@ class Gastos:
             self.v_log(f"Foto #{m['message_id']} del grupo de gastos: no es un ticket; se ignora.")
             return
         nombre = (m["usuario"] or "").split()
-        d = {"tipo_conv": "gasto", "chat_id": m["chat_id"], "origen": m["message_id"],
+        fecha_msg = GR._utc(m["enviado_utc"]).astimezone(self.reglas.zona).date().isoformat()
+        d = {"tipo_conv": "gasto", "modo": modo, "chat_id": m["chat_id"], "origen": m["message_id"],
              "autor": {"id": m["usuario_id"], "nombre": nombre[0] if nombre else "", "username": m["username"]},
              "foto": os.path.basename(m["foto"]) if m["foto"] else None, "tienda": lec["tienda"], "articulos": lec["articulos"],
              "campos": {"monto": lec["monto"], "tipo": lec["tipo"], "concepto": lec["concepto"], "pago": lec["pago"], "fecha": str(lec["fecha"]) if lec["fecha"] else None},
              "sugeridos": {}, "notas": list(lec["dudas"]), "seguridad": lec["seguridad"], "paso": None, "opciones": [], "intentos": 0, "defectos": [],
-             "pregunta": None, "recordatorio": None, "bot_ids": [], "reclamados": [], "en_ronda": [], "ultima_respuesta_utc": None, "fecha_msg": GR._utc(m["enviado_utc"]).astimezone(self.reglas.zona).date().isoformat()}
+             "pregunta": None, "recordatorio": None, "bot_ids": [], "reclamados": [], "en_ronda": [], "ultima_respuesta_utc": None, "fecha_msg": fecha_msg,
+             "dudoso": bool(lec["dudas"])}
+        if modo in ("rapido", "detalle"):                                          # fecha del mensaje; en «@gasto» solo: tipo Insumos y efectivo
+            d["campos"]["fecha"] = fecha_msg
+            if modo == "rapido":
+                d["campos"]["tipo"] = next((t for t in cat["tipos"] if _norm(t) == "insumos"), "Insumos")
+                d["campos"]["pago"] = "efectivo"
+        elif not d["campos"]["fecha"]:
+            d["campos"]["fecha"] = fecha_msg
+            d["notas"].append("La fecha no se vio; se usó el día del mensaje.")
+        if modo in ("foto", "libre") and not d["campos"]["pago"]:
+            d["campos"]["pago"] = "efectivo"
+            d["notas"].append("No se indicó la forma de pago; se registró como efectivo.")
         if m["adjunto"] == "photo" and lec["seguridad"] == "baja":                  # Claude no está seguro: lo propuesto pasa a ser solo una sugerencia
             d["sugeridos"] = {"tipo": d["campos"]["tipo"], "concepto": d["campos"]["concepto"]}
             d["campos"]["tipo"] = d["campos"]["concepto"] = None
@@ -331,7 +369,7 @@ class Gastos:
     # ----- preguntas
     def _faltantes(self, d):
         c = d["campos"]
-        return [k for k in ORDEN if not c.get(k)]
+        return [k for k in ORDENES[d.get("modo") or "libre"] if not c.get(k)]
 
     def _opciones_concepto(self, d):
         cat = self.catalogo(self.v.reloj())
@@ -342,29 +380,47 @@ class Gastos:
                 ops += [x for x in lista if _norm(x) not in {_norm(o) for o in ops}]
         return ops[:5]
 
+    def _filas(self, d, paso, etiquetas, por_fila=2):
+        botones = [[e, f"g{d['origen']}:{paso}:{i}"] for i, e in enumerate(etiquetas)]
+        return [botones[i:i + por_fila] for i in range(0, len(botones), por_fila)]
+
     def _pregunta(self, d, paso, ahora, reintento=False):
+        """-> (texto, botones|None). Con botones las opciones salen bajo el mensaje; sin ellos, numeradas en el texto. En los dos casos se puede contestar escribiendo."""
         cat, hoy = self.catalogo(ahora), self._hoy(ahora)
-        ops = []
+        ops, botones, usar = [], None, getattr(self.v, "botones", True)
+
+        def con_opciones(pregunta, final):
+            nonlocal botones
+            if usar:
+                botones = self._filas(d, paso, ops)
+                return pregunta + final
+            return pregunta + "\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(ops, 1)) + "\nResponde con el número (o escríbelo)."
         if paso == "monto":
             texto = "¿de cuánto fue el gasto? Escribe solo el monto, por ejemplo 350 o 1,250.50."
         elif paso == "tipo":
             sug = (d.get("sugeridos") or {}).get("tipo")
-            ops = ([sug] if sug else []) + [t for t in cat["tipos"] if t != sug]
-            ops = ops[:MAX_OPCIONES]
-            texto = ("¿de qué tipo es el gasto?" + (f" Me parece que es «{sug}»." if sug else "") + "\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(ops, 1))
-                     + "\nResponde con el número (o escribe el tipo).")
+            ops = (([sug] if sug else []) + [t for t in cat["tipos"] if t != sug])[:MAX_OPCIONES]
+            texto = con_opciones("¿de qué tipo es el gasto?" + (f" Me parece que es «{sug}»." if sug else ""), " Elige uno.")
         elif paso == "concepto":
-            ops = self._opciones_concepto(d)
-            texto = ("¿cuál es el concepto del gasto?" + ("\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(ops, 1)) + "\nElige un número o escríbelo con tus palabras."
-                                                          if ops else " Escríbelo corto, por ejemplo: compras de limpieza."))
+            if d.get("concepto_libre") or d.get("modo") == "detalle":
+                ops = []
+            elif d.get("modo") == "rapido":
+                ops = list(self.rapidos) + [OTRO]
+            else:
+                ops = self._opciones_concepto(d)
+            if ops:
+                texto = con_opciones("¿qué fue el gasto?" if d.get("modo") == "rapido" else "¿cuál es el concepto del gasto?",
+                                     " Elige una opción" + ("." if d.get("modo") == "rapido" else " o escríbelo con tus palabras."))
+            else:
+                texto = "¿cuál es el concepto del gasto? Escríbelo corto, por ejemplo: compras de limpieza."
         elif paso == "pago":
-            ops = ["Efectivo", "Tarjeta o transferencia"]
-            texto = "¿cómo se pagó?\n1) Efectivo\n2) Tarjeta o transferencia"
+            ops = ["Efectivo", "Tarjeta", "Transferencia"]
+            texto = con_opciones("¿cómo se pagó?", " Elige una opción.")
         else:
             ops = [f"Hoy ({fecha_humana(hoy)})", f"Ayer ({fecha_humana(hoy - datetime.timedelta(days=1))})"]
             texto = f"¿de qué fecha es el gasto?\n1) {ops[0]}\n2) {ops[1]}\nO escribe la fecha (por ejemplo 25/11)."
         d["paso"], d["opciones"] = paso, ops
-        return ("no te entendí. " if reintento else "") + texto
+        return ("no te entendí. " if reintento else "") + texto, botones
 
     def _siguiente(self, d, m, ahora, intro="", reintento=False):
         """Pregunta lo que falta; si ya está todo, deja el gasto listo para registrar."""
@@ -374,10 +430,10 @@ class Gastos:
             self.al.aclaracion_guardar(d["chat_id"], f"g{d['origen']}", "listo", 0, d, ahora)
             return
         paso = d["paso"] if reintento else falta[0]
-        texto = intro + self._pregunta(d, paso, ahora, reintento)
+        texto, botones = self._pregunta(d, paso, ahora, reintento)
         if not reintento:
             d["intentos"] = 0
-        d["pregunta"] = {"salida_id": self.v.decir(d["chat_id"], texto, d["autor"], d["origen"])}
+        d["pregunta"] = {"salida_id": self.v.decir(d["chat_id"], intro + texto, d["autor"], d["origen"], botones)}
         d["recordatorio"], d["en_ronda"] = None, []
         self.al.aclaracion_guardar(d["chat_id"], f"g{d['origen']}", "esperando", 0, d, ahora)
 
@@ -410,11 +466,19 @@ class Gastos:
                 x = self.al.salida(d[k]["salida_id"])
                 if x and x["message_id_enviado"] and x["message_id_enviado"] not in d["bot_ids"]:
                     d["bot_ids"].append(x["message_id_enviado"])
+        actuales = [x["message_id_enviado"] for k in ("pregunta", "recordatorio") if d.get(k)
+                    for x in [self.al.salida(d[k]["salida_id"])] if x and x["message_id_enviado"]]
+        for p in self.al.pulsaciones_nuevas(chat, actuales):                    # un botón se atiende al instante
+            self.al.marcar_pulsacion(p["id"])
+            _, paso, i = (p["dato"].split(":") + ["", "", ""])[:3]
+            if paso == d["paso"] and i.isdigit() and int(i) < len(d["opciones"]) and (not d["autor"]["id"] or p["usuario_id"] == d["autor"]["id"]):
+                self._responder(conv, ahora, d["opciones"][int(i)])
+                return
         propios = {d["origen"], *d["reclamados"]}
         for m in self.al.con.execute("SELECT * FROM mensajes WHERE chat_id=? AND procesado=0 AND enviado_utc>? ORDER BY enviado_utc, message_id", (chat, s["enviado_utc"])).fetchall():
-            if m["message_id"] in propios or DISPARADOR.match(m["texto"] or ""):
+            if m["message_id"] in propios or DISPARADOR.match(m["texto"] or "") or self.v.voz_pendiente(m):
                 continue
-            if m["responde_a"] in d["bot_ids"] or (d["autor"]["id"] and m["usuario_id"] == d["autor"]["id"] and not m["adjunto"] and (m["texto"] or "").strip()):
+            if m["responde_a"] in d["bot_ids"] or (d["autor"]["id"] and m["usuario_id"] == d["autor"]["id"] and m["adjunto"] in (None, "", "voice", "audio") and (m["texto"] or "").strip()):
                 d["reclamados"].append(m["message_id"])
                 d["en_ronda"].append(m["message_id"])
                 self.al.marcar_procesados([m])
@@ -437,10 +501,11 @@ class Gastos:
                                                            d["autor"], d["origen"])}
         self.al.aclaracion_guardar(chat, conv["clave"], "esperando", 0, d, ahora)
 
-    def _responder(self, conv, ahora):
+    def _responder(self, conv, ahora, texto=None):
         d, chat = conv["datos"], conv["chat_id"]
-        textos = [t for t in ((self.al.mensaje(chat, i) or {"texto": ""})["texto"] for i in d["en_ronda"]) if (t or "").strip()]
-        texto = textos[-1].strip() if textos else ""
+        if texto is None:
+            textos = [t for t in ((self.al.mensaje(chat, i) or {"texto": ""})["texto"] for i in d["en_ronda"]) if (t or "").strip()]
+            texto = textos[-1].strip() if textos else ""
         m = self._fila_origen(d)
         paso, c = d["paso"], d["campos"]
         ok = self._aplicar(d, paso, texto, ahora)
@@ -462,7 +527,11 @@ class Gastos:
             c["tipo"] = o
             return o is not None
         if paso == "concepto":
-            o = elegir_opcion(texto, d["opciones"]) if d["opciones"] and re.fullmatch(r"\D{0,3}\d{1,2}\D{0,2}", texto.strip()) else None
+            numero = re.fullmatch(r"\D{0,3}\d{1,2}\D{0,2}", texto.strip())
+            o = elegir_opcion(texto, d["opciones"]) if d["opciones"] and numero else next((x for x in d["opciones"] if _norm(x) == _norm(texto)), None)
+            if o and _norm(o) == _norm(OTRO):                                      # «Otro»: ahora el concepto se escribe
+                d["concepto_libre"], c["concepto"] = True, None
+                return True
             c["concepto"] = o or " ".join(texto.split())[:200] or None
             return c["concepto"] is not None
         if paso == "pago":
@@ -474,8 +543,9 @@ class Gastos:
         return c["fecha"] is not None
 
     def _rendirse(self, d, paso, texto, ahora):
-        """Dos intentos sin entender la respuesta: se sigue con un valor por omisión que queda anotado."""
+        """Dos intentos sin entender la respuesta: se sigue con un valor por omisión que queda anotado (y el gasto en amarillo)."""
         c = d["campos"]
+        d["dudoso"] = True
         if paso == "monto":
             d["abandonado"] = True
             d["notas"].append("No se entendió el monto.")
@@ -531,6 +601,7 @@ class Gastos:
             self.al.aclaracion_guardar(chat_id, conv["clave"], "listo", 0, conv["datos"], ahora)
 
     def _registro(self, d):
+        """Verde si todo se leyó o el autor lo contestó; amarillo si faltó algo (tipo o concepto sin contestar, respuesta no entendida o lectura dudosa)."""
         c, defectos = d["campos"], []
         tipo = c.get("tipo")
         if not tipo:
@@ -539,17 +610,12 @@ class Gastos:
         concepto = c.get("concepto") or d.get("tienda") or "sin concepto"
         if not c.get("concepto"):
             defectos.append("concepto")
-        pago = c.get("pago")
-        if not pago:
-            pago = "efectivo"
-            defectos.append("forma de pago (se supuso efectivo)")
+        pago = c.get("pago") or "efectivo"
         fecha = c.get("fecha") or d["fecha_msg"]
-        if not c.get("fecha"):
-            defectos.append("fecha (se usó el día del mensaje)")
         notas = list(d["notas"])
         if defectos:
             notas.append("Faltó: " + ", ".join(defectos) + ".")
-        estado = "rojo" if (d.get("vencida") or defectos) else "amarillo" if notas else "verde"
+        estado = "amarillo" if (d.get("vencida") or defectos or d.get("dudoso")) else "verde"
         monto = round(c["monto"], 2)
         fuente = {"chat_id": d["chat_id"], "mensajes": [d["origen"], *d["reclamados"]], "fotos": [d["foto"]] if d.get("foto") else []}
         reg = {"id_origen": f"tg:g{d['chat_id']}:{d['origen']}", "fecha": fecha, "personal": d["autor"]["nombre"] or "Telegram", "tipo": tipo, "concepto": concepto,
@@ -575,7 +641,7 @@ class Gastos:
         self.al.aclaracion_guardar(chat, conv["clave"], "cerrada", 0, d, ahora)
         resumen = f"{dinero(reg['efectivo'] + reg['electronico'])}, {reg['tipo']}: {reg['concepto']}, {'efectivo' if pago == 'efectivo' else 'tarjeta o transferencia'}, {fecha_humana(reg['fecha'])}"
         if d.get("vencida"):
-            texto = f"no tuve respuesta, así que registré el gasto con lo que había ({resumen}); queda en rojo para revisarlo en el tablero."
+            texto = f"no tuve respuesta, así que registré el gasto con lo que había ({resumen}); queda en amarillo para revisarlo en el tablero."
         else:
             texto = f"listo, registré el gasto: {resumen}." + (" Quedó marcado para revisión." if reg["estado"] != "verde" else "")
         self.v.decir(chat, texto, d["autor"], d["origen"])

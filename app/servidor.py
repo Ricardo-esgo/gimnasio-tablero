@@ -9,6 +9,8 @@ Solo usa la biblioteca estándar de Python y openpyxl. Variables de entorno:
   SESSION_SECRET       texto largo y secreto para firmar las sesiones
   SESSION_HORAS        duración de una sesión en horas (por defecto 12)
   COOKIE_SECURE        "true" si el tablero se sirve por HTTPS
+  COOKIE_NOMBRE        nombre de la cookie de sesión (por omisión sesion_gimnasio). Pon uno distinto en cada instalación del mismo servidor
+                       (QA y producción en puertos distintos comparten cookies porque el navegador no las separa por puerto)
   API_TOKEN_ESCRITURA  clave para dar de alta cierres y gastos por la API (sin ella, la API de carga queda apagada)
   API_TOKEN_LECTURA    clave opcional para consultar por la API sin poder escribir
   RESPALDO_HORAS       cada cuántas horas se respalda la base y se genera un Excel (por defecto 24; 0 = no)
@@ -58,7 +60,7 @@ RESPALDO_HORAS = float(os.environ.get("RESPALDO_HORAS", "24"))
 RESPALDOS_CONSERVAR = int(os.environ.get("RESPALDOS_CONSERVAR", "14"))
 CARPETA_RESPALDOS = str(Path(DB_DIR) / "respaldos")
 WEB = Path(__file__).parent / "web"
-COOKIE = "sesion_gimnasio"
+COOKIE = os.environ.get("COOKIE_NOMBRE", "sesion_gimnasio").strip() or "sesion_gimnasio"   # distinto en cada instalación que comparta servidor (las cookies no distinguen puertos)
 MAX_ADMIN = 20_000
 MAX_API = 1_000_000
 

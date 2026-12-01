@@ -16,6 +16,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-}              # texto largo y secreto; sin él, las sesiones se cierran al reiniciar
       SESSION_HORAS: ${SESSION_HORAS:-12}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}           # true si entras por HTTPS
+      COOKIE_NOMBRE: ${COOKIE_NOMBRE:-sesion_gimnasio}   # distinto en cada instalación del mismo servidor (QA / producción)
       API_TOKEN_ESCRITURA: ${API_TOKEN_ESCRITURA:-}    # clave para cargar cierres y gastos por la API; vacía = API apagada
       API_TOKEN_LECTURA: ${API_TOKEN_LECTURA:-}        # clave opcional solo para consultar
       RESPALDO_HORAS: ${RESPALDO_HORAS:-24}
@@ -80,10 +81,15 @@ services:
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       IA_MODELO: ${IA_MODELO:-}
       IA_MODO: ${IA_MODO:-sombra}                        # sombra = lee y calcula sin tocar el tablero; real = registra por la API
-      IA_INTERVALO_SEG: ${IA_INTERVALO_SEG:-20}
+      IA_INTERVALO_SEG: ${IA_INTERVALO_SEG:-5}           # cada cuántos segundos revisa si hay algo nuevo
+      IA_ESPERA_SEG: ${IA_ESPERA_SEG:-20}                # un lote de fotos se procesa cuando lleva este tiempo sin mensajes nuevos (antes eran 5 min)
       IA_RECORDATORIOS: ${IA_RECORDATORIOS:-si}          # el bot pide en el grupo de cierres el cierre que falta (no = apagado)
       IA_ACLARACIONES: ${IA_ACLARACIONES:-si}            # si un cierre quedaría en rojo, el bot le pregunta primero al autor (no = apagado)
-      IA_GASTOS: ${IA_GASTOS:-si}                        # gastos con el bot: «@gasto» o la foto de un ticket (no = apagado)
+      IA_GASTOS: ${IA_GASTOS:-si}                        # gastos con el bot: «@gasto», «@gasto detalle» o la foto de un ticket (no = apagado)
+      IA_BOTONES: ${IA_BOTONES:-si}                      # las preguntas de gastos salen con botones (no = opciones numeradas por texto)
+      GASTO_RAPIDOS: ${GASTO_RAPIDOS:-}                  # botones del «@gasto» a secas, separados por «;» (vacío = 2 x agua;1 x agua;papel de baño)
+      IA_VOZ: ${IA_VOZ:-si}                              # entiende las notas de voz con Whisper (no = se ignoran)
+      IA_VOZ_MODELO: ${IA_VOZ_MODELO:-small}             # tiny / base / small / medium: más grande entiende mejor pero tarda más y pesa más
       API_URL: http://tablero:8080
       API_TOKEN: ${API_TOKEN_ESCRITURA:-}
       TG_CHATS: ${TG_CHATS:-}

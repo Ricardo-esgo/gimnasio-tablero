@@ -70,6 +70,8 @@ class Receptor:
             adj, file_id = "document", msg["document"]["file_id"]
         else:
             adj = next((a for a in ADJUNTOS if msg.get(a)), None)
+            if adj in ("voice", "audio"):
+                file_id = msg[adj].get("file_id")                 # las notas de voz se descargan para transcribirlas
         enviado = datetime.datetime.fromtimestamp(msg["date"], datetime.timezone.utc)
         editado = datetime.datetime.fromtimestamp(msg["edit_date"], datetime.timezone.utc) if msg.get("edit_date") else None
         usuario = msg.get("from") or {}
@@ -94,12 +96,39 @@ class Receptor:
             return
         carpeta = os.path.join("fotos", str(d["chat_id"]))
         os.makedirs(self.al.ruta_foto(carpeta), exist_ok=True)
-        ruta = os.path.join(carpeta, f"{d['message_id']}_{d['file_id'][-8:]}.jpg")
+        extension = {"voice": "ogg", "audio": "mp3"}.get(d.get("adjunto"), "jpg")
+        ruta = os.path.join(carpeta, f"{d['message_id']}_{d['file_id'][-8:]}.{extension}")
         with open(self.al.ruta_foto(ruta), "wb") as f:
             f.write(datos)
         d["foto"] = ruta
 
+    def _boton(self, cb):
+        """Alguien pulsó un botón de un mensaje del bot: se guarda para la lectura, se le quita el «cargando» y el mensaje se queda con su elección."""
+        msg = cb.get("message") or {}
+        chat_id, mid, quien = (msg.get("chat") or {}).get("id"), msg.get("message_id"), cb.get("from") or {}
+
+        def contestar(texto=None):
+            try:
+                self.api.responder_boton(cb["id"], texto)
+            except (ErrorTelegram, urllib.error.URLError, OSError):
+                pass                                              # un botón viejo ya no se puede contestar: no importa
+        if chat_id not in self.chats or mid is None:
+            return contestar()
+        s = self.al.salida_por_mensaje(self.chats[chat_id]["alias"], mid)
+        if s and s["solo_usuario"] and quien.get("id") != s["solo_usuario"]:
+            return contestar("Esta pregunta es de otra persona.")
+        dato = cb.get("data") or ""
+        etiqueta = next((b["text"] for fila in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for b in fila if b.get("callback_data") == dato), dato)
+        self.al.guardar_pulsacion(chat_id, mid, dato, etiqueta, quien.get("id"))
+        contestar()
+        try:
+            self.api.editar(chat_id, mid, f"{msg.get('text') or ''}\n✔ {etiqueta}", msg.get("entities"))
+        except (ErrorTelegram, urllib.error.URLError, OSError):
+            pass
+
     def procesar(self, upd):
+        if upd.get("callback_query"):
+            return self._boton(upd["callback_query"])
         msg, es_edicion = upd.get("message"), False
         if not msg:
             msg, es_edicion = upd.get("edited_message"), True
@@ -149,7 +178,8 @@ class Receptor:
                 self.al.marcar_salida(s["id"], error=f"no hay un chat con alias «{s['alias']}» en TG_CHATS")
                 continue
             try:
-                r = self.enviar(chat, s["texto"], s["responde_a"], tuple(json.loads(s["mencionar"])) if s["mencionar"] else None)
+                botones = json.loads(s["botones"]) if s.get("botones") else None
+                r = self.enviar(chat, s["texto"], s["responde_a"], tuple(json.loads(s["mencionar"])) if s["mencionar"] else None, *([botones] if botones else []))
                 self.al.marcar_salida(s["id"], message_id=(r or {}).get("message_id"))
             except ErrorTelegram as e:
                 log(f"AVISO: no se pudo enviar un mensaje a «{s['alias']}»: {e}")
@@ -157,13 +187,13 @@ class Receptor:
 
     def reintentar_fotos(self):
         for m in self.al.fotos_sin_descargar():
-            d = {"file_id": m["file_id"], "chat_id": m["chat_id"], "message_id": m["message_id"], "foto": None, "foto_error": None}
+            d = {"file_id": m["file_id"], "chat_id": m["chat_id"], "message_id": m["message_id"], "adjunto": m["adjunto"], "foto": None, "foto_error": None}
             self._descargar(d)
             if d["foto"] or d["foto_error"]:
                 self.al.poner_foto(m["chat_id"], m["message_id"], d["foto"], d["foto_error"])
 
     # ---------- escribir
-    def enviar(self, chat_id, texto, responder_a=None, mencionar=None):
+    def enviar(self, chat_id, texto, responder_a=None, mencionar=None, botones=None):
         """Escribe en un chat permitido, respetando unos 20 mensajes por minuto por grupo."""
         if chat_id not in self.chats:
             raise ValueError(f"El chat {chat_id} no está en la lista permitida; no se le escribe.")
@@ -172,7 +202,7 @@ class Receptor:
             self.dormir(falta)
         for intento in range(3):
             try:
-                r = self.api.enviar(chat_id, texto, responder_a, mencionar)
+                r = self.api.enviar(chat_id, texto, responder_a, mencionar, *([botones] if botones else []))
                 break
             except ErrorTelegram as e:
                 if e.codigo == 429 and intento < 2:

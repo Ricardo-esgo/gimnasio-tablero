@@ -49,7 +49,7 @@ class TelegramAPI:
 
     def actualizaciones(self, desde, espera_larga=30):
         return self._llamar("getUpdates", {"offset": desde, "timeout": espera_larga,
-                                           "allowed_updates": ["message", "edited_message"]},
+                                           "allowed_updates": ["message", "edited_message", "callback_query"]},
                             espera=espera_larga + 15)
 
     def archivo(self, file_id):
@@ -61,8 +61,9 @@ class TelegramAPI:
         with urllib.request.urlopen(url, timeout=60) as r:
             return r.read()
 
-    def enviar(self, chat_id, texto, responder_a=None, mencionar=None):
-        """Escribe en un chat. `mencionar` = (user_id, nombre): el texto empieza con ese nombre enlazado a la persona."""
+    def enviar(self, chat_id, texto, responder_a=None, mencionar=None, botones=None):
+        """Escribe en un chat. `mencionar` = (user_id, nombre): el texto empieza con ese nombre enlazado a la persona.
+        `botones` = filas de [etiqueta, dato]: botones que salen bajo el mensaje (el dato mide como máximo 64 bytes)."""
         datos = {"chat_id": chat_id, "text": texto}
         if responder_a:
             datos["reply_parameters"] = {"message_id": responder_a, "allow_sending_without_reply": True}
@@ -70,4 +71,20 @@ class TelegramAPI:
             uid, nombre = mencionar
             datos["text"] = f"{nombre}, {texto}"
             datos["entities"] = [{"type": "text_mention", "offset": 0, "length": _utf16(nombre), "user": {"id": uid}}]
+        if botones:
+            datos["reply_markup"] = {"inline_keyboard": [[{"text": etiqueta, "callback_data": dato} for etiqueta, dato in fila] for fila in botones]}
         return self._llamar("sendMessage", datos)
+
+    def responder_boton(self, callback_id, texto=None):
+        """Quita el «cargando» del botón que se pulsó (y, si se da, muestra un aviso breve arriba)."""
+        datos = {"callback_query_id": callback_id}
+        if texto:
+            datos["text"] = texto[:190]
+        return self._llamar("answerCallbackQuery", datos)
+
+    def editar(self, chat_id, message_id, texto, entities=None):
+        """Cambia el texto de un mensaje del bot y le quita los botones."""
+        datos = {"chat_id": chat_id, "message_id": message_id, "text": texto, "reply_markup": {"inline_keyboard": []}}
+        if entities:
+            datos["entities"] = entities
+        return self._llamar("editMessageText", datos)

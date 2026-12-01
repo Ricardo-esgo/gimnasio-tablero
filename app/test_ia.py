@@ -1215,6 +1215,149 @@ class AclaracionesEnVivo(unittest.TestCase):
         self.assertIsNone(AC.elegir_motivo([{"estado_final": "amarillo", "motivos_rojo": []}]))
 
 
+def par(libreta, sistema, monto, fecha_libreta=None, fecha_reloj=None, falta=0):
+    """Lectura de UN cierre: una libreta con una línea de `monto` y su pantalla del sistema; con `falta` > 0 la morralla declarada queda corta (cierre en rojo)."""
+    lin = [{"monto": monto, "detalle": "socio", "categoria": "membresia", "electronico": False, "marca": ""}]
+    lec = lectura_con(libreta, sistema, fecha=None, morralla=monto - falta, total=monto, lineas=lin)
+    lec["libretas"][0]["fecha"], lec["sistemas"][0]["fecha"] = fecha_libreta, fecha_reloj
+    return lec
+
+
+def unir(*lecturas):
+    return {"fotos": sum((l["fotos"] for l in lecturas), []), "libretas": sum((l["libretas"] for l in lecturas), []),
+            "sistemas": sum((l["sistemas"] for l in lecturas), []), "comprobantes": [], "gastos": [], "dudas": [], "explicacion": None}
+
+
+class LotesConVariosCierres(unittest.TestCase):
+    """Un lote de fotos con los cierres de varios días: cada cierre se atiende por separado, uno tras otro."""
+    CHATS = {-1: {"alias": "cierres", "tipos": ["cierre"]}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.al = AL.Almacen(self.tmp.name)
+        self.cache = os.path.join(self.tmp.name, "lecturas")
+        self.reglas = GR.Reglas(ZONA, personal={"jeremy": "M"})
+        self.ahora = datetime.datetime(2026, 11, 4, 4, 30, tzinfo=datetime.timezone.utc)
+        for n, (hora, foto) in enumerate((("04:10:00", "s650.jpg"), ("04:10:10", "l250.jpg"), ("04:10:20", "l650.jpg"), ("04:10:30", "s250.jpg")), 1):
+            self.msg(n, hora, foto)
+
+    def msg(self, n, hora, foto=None, texto="", responde_a=None):
+        if foto:
+            with open(os.path.join(self.al.raiz_fotos, foto), "wb") as f:
+                f.write(b"x")
+        self.al.guardar_nuevo({"chat_id": -1, "message_id": n, "grupo": "cierres", "update_id": n, "enviado_utc": f"2026-11-04T{hora}Z",
+                               "enviado_local": "2026-11-03 22:10", "usuario_id": 7, "usuario": "Jeremy Pérez", "username": None, "texto": texto,
+                               "adjunto": "photo" if foto else None, "file_id": "f%d" % n if foto else None, "foto": os.path.join("fotos", foto) if foto else None,
+                               "foto_error": None, "responde_a": responde_a})
+        self.al.con.execute("UPDATE mensajes SET recibido_utc=enviado_utc WHERE chat_id=-1 AND message_id=?", (n,))
+
+    def vivo(self, ejecutor, aclarar=False):
+        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor, self.cache, "sombra", None, reloj=lambda: self.ahora, recordar=False, aclarar=aclarar)
+
+    def ejecutor(self, x, y):
+        """x = el cierre de 650 (fotos s650 y l650), y = el de 250 (l250 y s250). Primero se lee el lote entero; después, lo que queda."""
+        return EjecutorPorFotos({("s650.jpg", "l250.jpg", "l650.jpg", "s250.jpg"): unir(x, y), ("l250.jpg", "s250.jpg"): y})
+
+    def registrados(self, v):
+        if not os.path.exists(v.sombra):
+            return []
+        with open(v.sombra, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def salidas(self):
+        return [dict(f) for f in self.al.con.execute("SELECT * FROM salida ORDER BY id")]
+
+    def enviar_pendientes(self):
+        n = 900 + len([s for s in self.salidas() if s["enviado_utc"]])
+        for s in self.salidas():
+            if not s["enviado_utc"]:
+                self.al.con.execute("UPDATE salida SET enviado_utc=?, message_id_enviado=? WHERE id=?", (AL.iso(self.ahora), n, s["id"]))
+                n += 1
+
+    def pendientes(self):
+        return sorted(r[0] for r in self.al.con.execute("SELECT message_id FROM mensajes WHERE procesado=0"))
+
+    def test_cada_cierre_toma_la_fecha_de_su_libreta_aunque_los_relojes_de_las_pantallas_coincidan(self):
+        x = par("l650.jpg", "s650.jpg", 650, fecha_libreta="2026-11-03", fecha_reloj="2026-11-03")
+        y = par("l250.jpg", "s250.jpg", 250, fecha_libreta="2026-11-01", fecha_reloj="2026-11-03")     # fotografiada el 3, es del 1
+        ej = self.ejecutor(x, y)
+        v = self.vivo(ej)
+        v.ciclo()
+        (fila,) = self.registrados(v)
+        self.assertEqual([(r["fecha"], r["estado"]) for r in fila["registros"]], [("2026-11-03", "verde")])     # llegó primero el de 650
+        self.assertEqual(self.pendientes(), [2, 4])                     # el otro cierre espera su turno
+        v.ciclo()
+        filas = self.registrados(v)
+        self.assertEqual([r["fecha"] for f in filas for r in f["registros"]], ["2026-11-03", "2026-11-01"])
+        self.assertEqual([r["estado"] for f in filas for r in f["registros"]], ["verde", "verde"])
+        self.assertEqual(self.pendientes(), [])
+        self.assertEqual(len(ej.leidos), 2)                              # el lote entero y, después, lo que quedaba
+
+    def test_el_cierre_sin_fecha_visible_no_hereda_la_del_otro(self):
+        x = par("l650.jpg", "s650.jpg", 650, fecha_libreta="2026-11-02")
+        y = par("l250.jpg", "s250.jpg", 250)                              # sin ninguna fecha: se toma el día en que llegó (3 de noviembre)
+        v = self.vivo(self.ejecutor(x, y))
+        v.ciclo()
+        v.ciclo()
+        fechas = {r["fecha"]: r["estado"] for f in self.registrados(v) for r in f["registros"]}
+        self.assertEqual(fechas, {"2026-11-02": "verde", "2026-11-03": "amarillo"})
+
+    def test_un_solo_cierre_no_se_parte(self):
+        x = par("l650.jpg", "s650.jpg", 650, fecha_libreta="2026-11-03")
+        ej = EjecutorPorFotos({("s650.jpg", "l650.jpg"): x})
+        self.al.con.execute("DELETE FROM mensajes WHERE message_id IN (2, 4)")
+        v = self.vivo(ej)
+        v.ciclo()
+        self.assertEqual(len(self.registrados(v)), 1)
+        self.assertEqual(self.pendientes(), [])
+
+    def test_las_aclaraciones_van_una_por_cierre_y_en_orden(self):
+        x = par("l650.jpg", "s650.jpg", 650, fecha_libreta="2026-11-03", falta=50)
+        y = par("l250.jpg", "s250.jpg", 250, fecha_libreta="2026-11-01", falta=20)
+        v = self.vivo(self.ejecutor(x, y), aclarar=True)
+        v.ciclo()
+        self.assertEqual(self.registrados(v), [])
+        (q1,) = self.salidas()
+        self.assertIn("3 de noviembre", q1["texto"])                    # primero se pregunta por el cierre que llegó primero
+        v.ciclo()
+        self.assertEqual(len(self.salidas()), 1)                        # y no se pregunta por el segundo mientras tanto
+        self.enviar_pendientes()
+        self.ahora += datetime.timedelta(minutes=2)
+        self.msg(10, "04:32:00", texto="Fue el cambio de un billete", responde_a=900)
+        self.ahora += datetime.timedelta(minutes=2)
+        v.ciclo()
+        filas = self.registrados(v)                                      # ya contestó: el primero se registra
+        self.assertEqual([(r["fecha"], r["estado"]) for f in filas for r in f["registros"]], [("2026-11-03", "rojo")])
+        self.assertIn("ya quedó registrado", self.salidas()[-1]["texto"])
+        self.assertEqual(self.pendientes(), [2, 4])
+        v.ciclo()                                                        # ahora sí, el segundo cierre
+        self.assertIn("1 de noviembre", self.salidas()[-1]["texto"])
+        self.assertEqual(len(self.registrados(v)), 1)
+        self.enviar_pendientes()
+        self.ahora += datetime.timedelta(minutes=2)
+        self.msg(11, "04:36:00", texto="Se pagó al repartidor", responde_a=902)
+        self.ahora += datetime.timedelta(minutes=2)
+        v.ciclo()
+        filas = self.registrados(v)
+        self.assertEqual([r["fecha"] for f in filas for r in f["registros"]], ["2026-11-03", "2026-11-01"])
+        self.assertIn("Se pagó al repartidor", filas[1]["registros"][0]["observaciones"])
+        self.assertNotIn("billete", filas[1]["registros"][0]["observaciones"])        # cada cierre guarda solo su aclaración
+        self.assertEqual(self.pendientes(), [])
+
+    def test_la_lectura_guardada_de_otras_fotos_se_vuelve_a_leer(self):
+        x = par("l650.jpg", "s650.jpg", 650, fecha_libreta="2026-11-03")
+        ej = EjecutorPorFotos({("s650.jpg", "l650.jpg"): x})
+        self.al.con.execute("DELETE FROM mensajes WHERE message_id IN (2, 4)")
+        os.makedirs(self.cache)
+        with open(os.path.join(self.cache, "-1_1.json"), "w") as f:                  # una lectura de cuando el reporte tenía otras fotos
+            json.dump({"fotos": [{"foto": "otra.jpg", "tipo": "libreta"}], "libretas": [], "sistemas": [], "comprobantes": [], "gastos": [], "dudas": []}, f)
+        v = self.vivo(ej)
+        v.ciclo()
+        self.assertEqual(len(ej.leidos), 1)
+        self.assertEqual(len(self.registrados(v)), 1)
+
+
 def ticket(**kw):
     base = {"es_gasto": True, "tienda": "Aurrerá", "fecha": "2026-11-03", "total": 350, "articulos": ["barras", "bebidas"], "forma_pago": "tarjeta",
             "tipo": "Mercancía", "concepto": "compras mercancías Aurrerá", "seguridad": "alta", "dudas": []}
@@ -1283,6 +1426,20 @@ class GastosEnVivo(unittest.TestCase):
     def avanzar(self, minutos):
         self.ahora += datetime.timedelta(minutes=minutos)
 
+    def botones(self):
+        """Etiquetas de los botones del último mensaje del bot que los trae ([] si no trae)."""
+        sal = self.salidas()
+        return [b[0] for fila in json.loads(sal[-1]["botones"]) for b in fila] if sal and sal[-1]["botones"] else []
+
+    def pulsar(self, v, etiqueta, uid=7, chat=-2):
+        """Alguien pulsa un botón del último mensaje del bot (lo que haría el receptor al recibir el clic); el bot lo ve medio minuto después."""
+        self.enviar_pendientes()
+        s = [x for x in self.salidas() if x["botones"]][-1]
+        dato = next(b[1] for fila in json.loads(s["botones"]) for b in fila if b[0] == etiqueta)
+        self.al.guardar_pulsacion(chat, s["message_id_enviado"], dato, etiqueta, uid)
+        self.avanzar(0.5)
+        v.ciclo()
+
     def sombra(self, v):
         if not os.path.exists(v.sombra):
             return []
@@ -1316,66 +1473,119 @@ class GastosEnVivo(unittest.TestCase):
         self.assertIn("$350", s["texto"])
         self.assertEqual(self.al.con.execute("SELECT COUNT(*) FROM mensajes WHERE procesado=0").fetchone()[0], 0)
 
-    def test_ticket_dudoso_pregunta_solo_lo_que_falta_con_opciones(self):
+    def test_ticket_dudoso_pregunta_solo_lo_que_falta_con_botones(self):
         v = self.vivo(EjecutorGasto(ticket(fecha=None, seguridad="baja", tipo="Insumos", concepto="limpieza")))
         self.arrancar(v, foto="t.jpg")
         self.assertEqual(self.sombra(v), [])
         (q,) = self.salidas()
         self.assertIn("vi el ticket de Aurrerá por $350", q["texto"])
         self.assertIn("Me parece que es «Insumos»", q["texto"])
-        self.assertIn("1) Insumos", q["texto"])
-        self.assertEqual(json.loads(q["mencionar"]), [7, "Jeremy"])
-        self.turno(v, "1")                                              # tipo: la sugerencia
+        self.assertEqual(self.botones()[0], "Insumos")                   # la sugerencia va primero
+        self.assertEqual((json.loads(q["mencionar"]), q["solo_usuario"]), ([7, "Jeremy"], 7))
+        self.pulsar(v, "Insumos")
         self.assertIn("¿cuál es el concepto", self.salidas()[-1]["texto"])
-        self.assertIn("1) limpieza", self.salidas()[-1]["texto"])
-        self.turno(v, "1")                                              # concepto: la sugerencia
-        self.assertIn("¿de qué fecha", self.salidas()[-1]["texto"])
-        self.turno(v, "ayer")
+        self.assertEqual(self.botones()[0], "limpieza")
+        self.pulsar(v, "limpieza")                                       # sin preguntar fecha ni forma de pago: la fecha es la del mensaje
         (fila,) = self.sombra(v)
         r = fila["registros"][0]
-        self.assertEqual((r["fecha"], r["tipo"], r["concepto"], r["electronico"]), ("2026-11-02", "Insumos", "limpieza", 350))
+        self.assertEqual((r["fecha"], r["tipo"], r["concepto"], r["electronico"], r["estado"]), ("2026-11-03", "Insumos", "limpieza", 350, "verde"))
+        self.assertIn("día del mensaje", r["observaciones"])
 
-    def test_arroba_gasto_sin_datos_hace_todas_las_preguntas(self):
-        v = self.vivo(EjecutorGasto({}))
-        self.arrancar(v, texto="@gasto")
-        self.assertIn("¿de cuánto", self.salidas()[-1]["texto"])
-        self.turno(v, "$1,250.50")
-        self.assertIn("¿de qué tipo", self.salidas()[-1]["texto"])
-        self.turno(v, "mercancía")
-        self.assertIn("¿cuál es el concepto", self.salidas()[-1]["texto"])
-        self.turno(v, "compras mercancías Zorro")
-        self.assertIn("¿cómo se pagó", self.salidas()[-1]["texto"])
+    def test_tambien_se_puede_contestar_escribiendo(self):
+        v = self.vivo(EjecutorGasto(ticket(seguridad="baja", tipo="Insumos", concepto="limpieza")))
+        self.arrancar(v, foto="t.jpg")
         self.turno(v, "1")
-        self.assertIn("¿de qué fecha", self.salidas()[-1]["texto"])
-        self.turno(v, "25/10")
+        self.turno(v, "limpieza de baños")
+        (fila,) = self.sombra(v)
+        self.assertEqual((fila["registros"][0]["tipo"], fila["registros"][0]["concepto"]), ("Insumos", "limpieza de baños"))
+
+    def test_un_boton_de_otra_persona_no_cuenta(self):
+        v = self.vivo(EjecutorGasto(ticket(seguridad="baja", tipo="Insumos", concepto="limpieza")))
+        self.arrancar(v, foto="t.jpg")
+        self.pulsar(v, "Insumos", uid=99)
+        self.assertEqual(len(self.salidas()), 1)                          # sigue esperando la respuesta de quien mandó el ticket
+        self.pulsar(v, "Insumos")
+        self.assertIn("¿cuál es el concepto", self.salidas()[-1]["texto"])
+    def test_arroba_gasto_solo_pide_el_concepto_con_botones_y_el_monto(self):
+        ej = EjecutorGasto({})
+        v = self.vivo(ej)
+        self.arrancar(v, texto="@gasto")
+        self.assertEqual(self.botones(), ["2 x agua", "1 x agua", "papel de baño", "Otro"])
+        self.assertEqual(ej.prompts, [])                                  # el formulario no necesita a Claude
+        self.pulsar(v, "1 x agua")
+        self.assertIn("¿de cuánto", self.salidas()[-1]["texto"])
+        self.turno(v, "$35")
         (fila,) = self.sombra(v)
         r = fila["registros"][0]
-        self.assertEqual((r["fecha"], r["tipo"], r["concepto"], r["efectivo"], r["electronico"]), ("2026-10-25", "Mercancía", "compras mercancías Zorro", 1250.5, 0))
+        self.assertEqual((r["fecha"], r["tipo"], r["concepto"], r["efectivo"], r["electronico"], r["estado"]), ("2026-11-03", "Insumos", "1 x agua", 35, 0, "verde"))
         self.assertIn("registré el gasto", self.salidas()[-1]["texto"])
 
-    def test_arroba_gasto_con_datos_pregunta_solo_la_fecha(self):
+    def test_arroba_gasto_otro_pide_el_concepto_escrito(self):
+        v = self.vivo(EjecutorGasto({}))
+        self.arrancar(v, texto="@gasto")
+        self.pulsar(v, "Otro")
+        self.assertIn("Escríbelo", self.salidas()[-1]["texto"])
+        self.assertEqual(self.botones(), [])
+        self.turno(v, "cinta adhesiva")
+        self.turno(v, "48.50")
+        (fila,) = self.sombra(v)
+        r = fila["registros"][0]
+        self.assertEqual((r["tipo"], r["concepto"], r["efectivo"], r["estado"]), ("Insumos", "cinta adhesiva", 48.5, "verde"))
+
+    def test_arroba_gasto_detalle_pregunta_tipo_concepto_pago_y_monto(self):
+        ej = EjecutorGasto({})
+        v = self.vivo(ej)
+        self.arrancar(v, texto="@gasto detalle")
+        self.assertEqual(self.botones(), ["Insumos", "Mercancía", "Nómina", "Renta", "Servicios", "Expansión"])
+        self.pulsar(v, "Mercancía")
+        self.assertEqual(self.botones(), [])
+        self.assertIn("¿cuál es el concepto", self.salidas()[-1]["texto"])
+        self.turno(v, "compras mercancías Zorro")
+        self.assertEqual(self.botones(), ["Efectivo", "Tarjeta", "Transferencia"])
+        self.pulsar(v, "Transferencia")
+        self.assertIn("¿de cuánto", self.salidas()[-1]["texto"])
+        self.turno(v, "1,250.50")
+        (fila,) = self.sombra(v)
+        r = fila["registros"][0]
+        self.assertEqual((r["fecha"], r["tipo"], r["concepto"], r["efectivo"], r["electronico"], r["estado"]),
+                         ("2026-11-03", "Mercancía", "compras mercancías Zorro", 0, 1250.5, "verde"))
+        self.assertEqual(ej.prompts, [])
+    def test_arroba_gasto_con_datos_se_registra_sin_preguntar(self):
         ej = EjecutorGasto(ticket(fecha=None, forma_pago="efectivo", total=350, concepto="compras mercancías Zorro"))
         v = self.vivo(ej)
         self.arrancar(v, texto="@gasto 350 zorro efectivo")
         self.assertIn("350 zorro efectivo", ej.prompts[0])
-        (q,) = self.salidas()
-        self.assertIn("¿de qué fecha", q["texto"])
-        self.turno(v, "1")
-        (fila,) = self.sombra(v)
-        self.assertEqual((fila["registros"][0]["fecha"], fila["registros"][0]["efectivo"]), ("2026-11-03", 350))
+        (fila,) = self.sombra(v)                                          # sin fecha en el texto: la del mensaje; nada que preguntar
+        self.assertEqual((fila["registros"][0]["fecha"], fila["registros"][0]["efectivo"], fila["registros"][0]["estado"]), ("2026-11-03", 350, "verde"))
 
+    def test_sin_forma_de_pago_se_registra_en_efectivo(self):
+        v = self.vivo(EjecutorGasto(ticket(forma_pago=None)))
+        self.arrancar(v, foto="t.jpg")
+        (fila,) = self.sombra(v)
+        r = fila["registros"][0]
+        self.assertEqual((r["efectivo"], r["electronico"], r["estado"]), (350, 0, "verde"))
+        self.assertIn("efectivo", r["observaciones"])
     def test_el_gasto_queda_a_nombre_de_quien_lo_mando_y_no_cuenta_como_cierre(self):
         v = self.vivo(EjecutorGasto(ticket()))
-        self.arrancar(v, foto="t.jpg", chat=-1, texto="@gasto zorro")
+        self.arrancar(v, texto="@gasto zorro 350", chat=-1)
         self.assertEqual(len(self.sombra(v)), 1)
-        self.assertEqual(self.sombra(v)[0]["tabla"], "egresos")
-
+        self.assertEqual((self.sombra(v)[0]["tabla"], self.sombra(v)[0]["registros"][0]["personal"]), ("egresos", "Jeremy"))
     def test_una_foto_en_el_grupo_de_cierres_sin_la_marca_no_es_un_gasto(self):
         ej = EjecutorGasto(ticket())
         v = self.vivo(ej)
         self.arrancar(v, foto="t.jpg", chat=-1)
-        self.assertEqual(ej.prompts, [])
+        self.assertEqual((ej.prompts, self.salidas()), ([], []))
 
+    def test_una_foto_de_gasto_en_el_grupo_de_cierres_se_manda_a_operaciones(self):
+        ej = EjecutorGasto(ticket())
+        v = self.vivo(ej)
+        self.arrancar(v, foto="t.jpg", chat=-1, texto="@gasto zorro")
+        self.assertEqual((ej.prompts, self.sombra(v)), ([], []))
+        (aviso,) = self.salidas()
+        self.assertIn("chat de operaciones", aviso["texto"])
+        self.assertEqual(self.al.con.execute("SELECT COUNT(*) FROM mensajes WHERE procesado=0").fetchone()[0], 0)    # y esa foto no se lee como cierre
+        v.ciclo()
+        self.assertEqual(len(self.salidas()), 1)                          # el aviso sale una sola vez
     def test_foto_que_no_es_un_ticket_se_ignora(self):
         v = self.vivo(EjecutorGasto({"es_gasto": False}))
         self.arrancar(v, foto="meme.jpg")
@@ -1384,7 +1594,7 @@ class GastosEnVivo(unittest.TestCase):
 
     def test_si_no_entiende_el_monto_dos_veces_no_registra_y_avisa(self):
         v = self.vivo(EjecutorGasto({}))
-        self.arrancar(v, texto="@gasto")
+        self.arrancar(v, texto="@gasto zorro")
         self.turno(v, "no sé")
         self.assertIn("no te entendí", self.salidas()[-1]["texto"])
         self.turno(v, "quién sabe")
@@ -1392,8 +1602,7 @@ class GastosEnVivo(unittest.TestCase):
         textos = " | ".join(s["texto"] for s in self.salidas())
         self.assertIn("no pude registrar el gasto porque no tengo el monto", textos)
         self.assertTrue(any(s["alias"] == "operaciones" and "faltó el monto" in s["texto"] for s in self.salidas()))
-
-    def test_sin_respuesta_recuerda_y_a_los_40_minutos_registra_en_rojo_con_lo_que_hay(self):
+    def test_sin_respuesta_recuerda_y_a_los_40_minutos_registra_en_amarillo_con_lo_que_hay(self):
         v = self.vivo(EjecutorGasto(ticket(tipo=None, concepto=None, seguridad="baja", fecha="2026-11-03", forma_pago="efectivo")))
         self.arrancar(v, foto="t.jpg")
         self.enviar_pendientes()
@@ -1405,10 +1614,10 @@ class GastosEnVivo(unittest.TestCase):
         v.ciclo()
         (fila,) = self.sombra(v)
         r = fila["registros"][0]
-        self.assertEqual((r["estado"], r["tipo"], r["efectivo"]), ("rojo", "Por clasificar", 350))
+        self.assertEqual((r["estado"], r["tipo"], r["efectivo"]), ("amarillo", "Por clasificar", 350))
         self.assertIn("no respondió", r["observaciones"])
         self.assertIn("no tuve respuesta", self.salidas()[-1]["texto"])
-
+        self.assertIn("amarillo", self.salidas()[-1]["texto"])
     def test_si_claude_falla_se_reintenta_y_despues_se_registra(self):
         ej = EjecutorGasto(ErrorLectura("Claude no respondió"), ticket())
         v = self.vivo(ej)
@@ -1423,25 +1632,23 @@ class GastosEnVivo(unittest.TestCase):
 
     def test_el_gasto_que_se_reintenta_no_lo_marca_procesado_el_ciclo_de_cierres(self):
         v = self.vivo(EjecutorGasto(ErrorLectura("x"), ticket()))
-        self.arrancar(v, foto="t.jpg", chat=-1, texto="@gasto zorro")
+        self.arrancar(v, texto="@gasto zorro 350", chat=-1)
         self.avanzar(10)                                                # pasan los 5 min del reporte: el ciclo de cierres lo ve listo
         v.ciclo()
         self.assertEqual(len(self.sombra(v)), 1)
-
     def test_modo_real_usa_el_catalogo_del_tablero_y_manda_el_gasto_a_la_api(self):
         api = ApiGasto((200, {"resumen": "ok"}))
         v = self.vivo(EjecutorGasto(ticket(tipo=None, concepto=None, seguridad="baja", forma_pago="efectivo")), "real", api)
         self.arrancar(v, foto="t.jpg")
-        self.assertIn("1) Mercancia", self.salidas()[-1]["texto"])                # el tipo como está escrito en los datos
-        self.turno(v, "1")
-        self.assertIn("1) compras mercancías Zorro", self.salidas()[-1]["texto"])
-        self.turno(v, "2")
+        self.assertEqual(self.botones()[0], "Mercancia")                  # el tipo como está escrito en los datos
+        self.pulsar(v, "Mercancia")
+        self.assertEqual(self.botones(), ["compras mercancías Zorro", "compras mercancías Aurrerá"])
+        self.pulsar(v, "compras mercancías Aurrerá")
         tabla, registros = api.llamadas[0]
         self.assertEqual(tabla, "egresos")
         self.assertEqual((registros[0]["tipo"], registros[0]["concepto"], registros[0]["efectivo"]), ("Mercancia", "compras mercancías Aurrerá", 350))
         self.assertTrue(registros[0]["id_origen"].startswith("tg:g-2:"))
         self.assertNotIn("tabla", registros[0])
-
     def test_api_caida_reintenta_el_registro(self):
         api = ApiGasto(ErrorRed("sin red"), (200, {"resumen": "ok"}))
         v = self.vivo(EjecutorGasto(ticket()), "real", api)
@@ -1478,6 +1685,119 @@ class GastosEnVivo(unittest.TestCase):
         ops = ["Insumos", "Mercancía", "Nómina"]
         self.assertEqual((GA.elegir_opcion("2", ops), GA.elegir_opcion("2)", ops), GA.elegir_opcion("mercancia", ops), GA.elegir_opcion("nom", ops), GA.elegir_opcion("9", ops), GA.elegir_opcion("xyz", ops)),
                          ("Mercancía", "Mercancía", "Mercancía", "Nómina", None, None))
+
+
+class MotorVozFalso:
+    """Transcriptor de mentira: dice lo que se le programó para cada archivo de audio."""
+    def __init__(self, dichos):
+        self.dichos, self.llamadas = dichos, []
+
+    def transcribir(self, ruta):
+        self.llamadas.append(os.path.basename(ruta))
+        r = self.dichos[os.path.basename(ruta)]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+class NotasDeVoz(GastosEnVivo):
+    def nota(self, audio, chat=-2, responde_a=None, uid=7, texto=""):
+        """Llega una nota de voz ya descargada (el receptor la guardó como .ogg)."""
+        self.n += 1
+        with open(os.path.join(self.al.raiz_fotos, audio), "wb") as f:
+            f.write(b"ogg")
+        hora = self.ahora.strftime("%H:%M:%S")
+        self.al.guardar_nuevo({"chat_id": chat, "message_id": self.n, "grupo": self.CHATS[chat]["alias"], "update_id": self.n, "enviado_utc": f"2026-11-04T{hora}Z",
+                               "enviado_local": "2026-11-03 22:10", "usuario_id": uid, "usuario": "Jeremy Pérez", "username": None, "texto": texto,
+                               "adjunto": "voice", "file_id": "f%d" % self.n, "foto": os.path.join("fotos", audio), "foto_error": None, "responde_a": responde_a})
+        self.al.con.execute("UPDATE mensajes SET recibido_utc=enviado_utc WHERE chat_id=? AND message_id=?", (chat, self.n))
+        return self.n
+
+    def vivo_voz(self, motor, ejecutor=None):
+        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor or EjecutorGasto({}), self.cache, "sombra", None, reloj=lambda: self.ahora, recordar=False, gastos=True, voz=motor)
+
+    def test_disparador_hablado(self):
+        from lector_ia import voz as VZ
+        self.assertEqual(VZ.con_disparador("Gasto."), "@gasto")
+        self.assertEqual(VZ.con_disparador("Arroba gasto, detalle"), "@gasto detalle")
+        self.assertEqual(VZ.con_disparador("  gasto detalle."), "@gasto detalle.")
+        self.assertEqual(VZ.con_disparador("el gasto de hoy fue agua"), "el gasto de hoy fue agua")
+        self.assertEqual(VZ.con_disparador("gastos de la semana"), "gastos de la semana")
+
+    def test_nota_que_empieza_con_gasto_abre_el_formulario_rapido(self):
+        motor = MotorVozFalso({"a.ogg": ("Gasto", 0.9)})
+        v = self.vivo_voz(motor)
+        self.nota("a.ogg")
+        self.avanzar(0.5)
+        v.ciclo()
+        self.assertEqual(self.al.mensaje(-2, 1)["texto"], "@gasto")
+        self.assertEqual(self.al.mensaje(-2, 1)["transcripcion"], "Gasto")
+        self.assertEqual(self.botones(), ["2 x agua", "1 x agua", "papel de baño", "Otro"])
+
+    def test_el_concepto_y_el_monto_se_pueden_decir_de_viva_voz(self):
+        motor = MotorVozFalso({"a.ogg": ("arroba gasto", 0.9), "b.ogg": ("Dos garrafones de agua", 0.8), "c.ogg": ("85 pesos", 0.9)})
+        v = self.vivo_voz(motor)
+        self.nota("a.ogg")
+        self.avanzar(0.5)
+        v.ciclo()
+        self.pulsar(v, "Otro")
+        self.enviar_pendientes()
+        self.avanzar(1)
+        self.nota("b.ogg", responde_a=900)
+        self.avanzar(0.5)
+        v.ciclo()
+        self.assertIn("¿de cuánto", self.salidas()[-1]["texto"])
+        self.assertEqual(self.al.mensaje(-2, 2)["texto"], "Dos garrafones de agua")
+        self.enviar_pendientes()
+        self.avanzar(1)
+        self.nota("c.ogg", responde_a=901)
+        self.avanzar(0.5)
+        v.ciclo()
+        (fila,) = self.sombra(v)
+        r = fila["registros"][0]
+        self.assertEqual((r["tipo"], r["concepto"], r["efectivo"], r["estado"]), ("Insumos", "Dos garrafones de agua", 85, "verde"))
+
+    def test_nota_que_no_se_entiende_se_le_pide_al_autor_por_escrito(self):
+        motor = MotorVozFalso({"a.ogg": ("mmm", 0.1)})
+        v = self.vivo_voz(motor)
+        self.nota("a.ogg", chat=-1)
+        self.avanzar(0.5)
+        v.ciclo()
+        (s,) = self.salidas()
+        self.assertIn("no pude entender tu nota de voz", s["texto"])
+        self.assertEqual(self.al.mensaje(-1, 1)["transcripcion"], "")
+        v.ciclo()
+        self.assertEqual(len(self.salidas()), 1)                          # solo se avisa una vez
+        self.assertEqual(len(motor.llamadas), 1)
+
+    def test_si_whisper_falla_tres_veces_se_avisa_y_se_pide_escribir(self):
+        motor = MotorVozFalso({"a.ogg": RuntimeError("sin memoria")})
+        v = self.vivo_voz(motor)
+        self.nota("a.ogg", chat=-1)
+        for _ in range(3):
+            self.avanzar(0.5)
+            v.ciclo()
+        self.assertEqual(len(motor.llamadas), 3)
+        self.assertIn("no pude entender tu nota de voz", self.salidas()[-1]["texto"])
+
+    def test_una_nota_sin_transcribir_deja_esperando_la_aclaracion(self):
+        """Mientras la nota de voz no tiene texto, la respuesta no se reclama ni se da por contestada."""
+        motor = MotorVozFalso({})
+        v = self.vivo_voz(motor)
+        self.nota("a.ogg")
+        self.assertTrue(v.voz_pendiente(self.al.mensaje(-2, 1)))
+        motor.dichos["a.ogg"] = ("hola", 0.9)
+        self.avanzar(0.5)
+        v.ciclo()
+        self.assertFalse(v.voz_pendiente(self.al.mensaje(-2, 1)))
+
+    def test_sin_whisper_las_notas_se_ignoran_como_antes(self):
+        v = self.vivo_voz(None)
+        self.nota("a.ogg")
+        self.avanzar(0.5)
+        v.ciclo()
+        self.assertFalse(v.voz_pendiente(self.al.mensaje(-2, 1)))
+        self.assertEqual(self.salidas(), [])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Ciclo en vivo de la lectura: toma los reportes que llegaron por Telegram, los lee con Claude, hace las cuentas y los registra en el tablero.
 
-  reporte listo (5 min sin mensajes nuevos y fotos descargadas) -> lectura -> cierre(s) -> API  (o archivo `sombra.jsonl`)
+  reporte listo (unos segundos sin mensajes nuevos y fotos descargadas) -> lectura -> cierre(s) -> API  (o archivo `sombra.jsonl`)
+  Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (5 min) entre uno y otro, pero ya no se espera ese tiempo para leerlo:
+  se atiende en cuanto pasan IA_ESPERA_SEG (20 s) sin mensajes nuevos. Si después llega algo más del mismo reporte se atiende solo lo nuevo.
 
 Modos (IA_MODO): «sombra» (por omisión) calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
 «real» lo manda a la API. Los errores se avisan en el chat de operaciones por la cola de salida del receptor (este programa no tiene el token del bot).
@@ -19,6 +21,7 @@ from . import aclarar as AC
 from . import gastos as GA
 from . import proceso as PR
 from . import recordatorios as RE
+from . import voz as VZ
 from .api_kpis import ApiKpis, ErrorRed
 
 REINTENTOS = (60, 300, 900)            # segundos de espera tras el 1.º, 2.º y 3.º intento fallido de leer un reporte
@@ -32,13 +35,19 @@ def log(msg):
 
 class Vivo:
     def __init__(self, almacen, chats, reglas, ejecutor, cache, modo="sombra", api=None, carpeta_sombra=None,
-                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None, aclarar=False, gastos=False):
+                 margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None, aclarar=False, gastos=False,
+                 espera_seg=None, botones=True, gasto_rapidos=None, voz=None):
         self.al, self.chats, self.reglas, self.ejecutor, self.cache = almacen, chats, reglas, ejecutor, cache
+        self.espera_seg = espera_seg                                  # None = la ventana del reporte + margen (comportamiento anterior)
+        self.botones, self.gasto_rapidos = botones, gasto_rapidos     # botones de Telegram en las preguntas de gastos; opciones rápidas de «@gasto»
         self.modo, self.api, self.margen, self.alias_alertas, self.reloj = modo, api, margen_seg, alias_alertas, reloj
         alias_cierres = next((c["alias"] for c in chats.values() if "cierre" in c["tipos"]), None)
         self.recordatorios = RE.Recordatorios(almacen, reglas.zona, alias_cierres, reglas.personal, rng) if recordar and alias_cierres else None
         self.aclaraciones = AC.Aclaraciones(almacen, chats, reglas.zona, reloj) if aclarar else None
         self.gastos = GA.Gastos(self) if gastos else None
+        self.voz = VZ.Voz(self, voz) if voz is not None else None
+        if self.aclaraciones:
+            self.aclaraciones.voz_pendiente = self.voz_pendiente             # `voz`: algo con transcribir(ruta) -> (texto, seguridad), por ejemplo voz.Whisper
         self.sombra = os.path.join(carpeta_sombra or os.path.dirname(cache), "sombra.jsonl")
         if modo == "real" and api is None:
             raise ValueError("El modo real necesita la API del tablero (API_URL y API_TOKEN).")
@@ -58,6 +67,19 @@ class Vivo:
     def _guardar_bolsa(self, bolsa):
         self._guardar("ia_bolsa", [dict(x, fecha=str(x["fecha"])) for x in bolsa])
 
+    # ---------- fechas de reloj que no sirven (pantallas de un lote fotografiadas el mismo día)
+    def _sin_relojes(self, lectura):
+        """Quita la fecha a las pantallas cuyo reloj ya se descartó en un lote anterior (al atender los cierres de uno en uno, cada una llega sola)."""
+        malas = set(self._estado("ia_sin_reloj", []))
+        for s in lectura["sistemas"] if malas else ():
+            if s["foto"] in malas:
+                s["fecha"] = None
+        return lectura
+
+    def _recordar_relojes(self, fotos):
+        if fotos:
+            self._guardar("ia_sin_reloj", sorted(set(self._estado("ia_sin_reloj", [])) | set(fotos))[-300:])
+
     # ---------- qué reportes están listos
     def reportes_listos(self, ahora):
         listos = []
@@ -72,30 +94,39 @@ class Vivo:
                     g = dict(g, mensajes=[m for m in ms if not m["procesado"]], id=min(m["message_id"] for m in ms if not m["procesado"]))
                     ms = g["mensajes"]
                 ultimo = max(max(m["recibido_utc"], m["editado_utc"] or "") for m in ms)
-                if ultimo > AL.iso(ahora - datetime.timedelta(seconds=self.reglas.ventana_seg + self.margen)):
+                espera = self.espera_seg if self.espera_seg is not None else self.reglas.ventana_seg + self.margen
+                if ultimo > AL.iso(ahora - datetime.timedelta(seconds=espera)):
                     continue                                              # todavía pueden llegar más mensajes de este reporte
                 if any(m["file_id"] and not m["foto"] and not (m["foto_error"] or "").startswith(("grande", "purgada")) for m in ms):
                     continue                                              # una foto aún no se descarga
+                if any(self.voz_pendiente(m) for m in ms):
+                    continue                                              # una nota de voz aún no se transcribe
                 listos.append((c, g))
         return listos
+
+    def voz_pendiente(self, m):
+        return bool(self.voz and self.voz.pendiente(m))
 
     # ---------- avisos
     def avisar(self, texto):
         self.al.encolar_salida(self.alias_alertas, texto)
         log("AVISO a operaciones: " + texto.replace("\n", " "))
 
-    def decir(self, chat_id, texto, autor, responde_a):
-        return AC.decir(self.al, self.chats, chat_id, texto, autor, responde_a)
+    def decir(self, chat_id, texto, autor, responde_a, botones=None):
+        return AC.decir(self.al, self.chats, chat_id, texto, autor, responde_a, botones)
 
     def _quien(self, g):
         m = g["mensajes"][0]
         return f"{m['usuario'] or '?'} ({m['enviado_local'][:16]})"
 
     # ---------- un reporte
+    def _en_espera_por_error(self, g, ahora):
+        fila = self.al.error_info(g["chat_id"], g["mensajes"][0]["message_id"])
+        return bool(fila and (fila["estado"] == "error" or (fila["siguiente_utc"] and fila["siguiente_utc"] > AL.iso(ahora))))
+
     def atender(self, c, g, ahora):
         ms = g["mensajes"]
-        fila = self.al.error_info(g["chat_id"], ms[0]["message_id"])
-        if fila and (fila["estado"] == "error" or (fila["siguiente_utc"] and fila["siguiente_utc"] > AL.iso(ahora))):
+        if self._en_espera_por_error(g, ahora):
             return "espera"                                               # en error: solo un admin lo reenvía desde Revisión
         if self.gastos:
             libres = [m for m in ms if not self.gastos.es_pendiente(m)]       # un gasto que se está reintentando no se marca como procesado aquí
@@ -104,18 +135,31 @@ class Vivo:
                     return "espera"
                 g = dict(g, mensajes=libres, id=g["id"] if g["id"] in {m["message_id"] for m in libres} else libres[0]["message_id"])
                 ms = libres
-        conv = self.al.aclaracion(g["chat_id"], ms[0]["message_id"]) if self.aclaraciones else None
-        if conv and conv["estado"] == "esperando":
-            return "espera"                                               # el bot le preguntó algo al autor y espera su respuesta
         if "cierre" not in c["tipos"]:
             self.al.marcar_procesados(ms)                                 # los gastos y avisos de pago de otros chats llegan en una etapa posterior
             return "ignorado"
         if not any(m["adjunto"] == "photo" for m in ms):
             self.al.marcar_procesados(ms)
             return "sin_fotos"
+        previa = PR.obtener_lectura(g, self.al, self.reglas.zona, self.ejecutor, self.cache)
+        n_cierres = 1
+        if previa[0] is not None and not previa[2]:
+            self._sin_relojes(previa[0])
+            partes = PR.partir(g, previa[0])                              # un lote con varios cierres: se atiende uno a la vez, el que llegó primero
+            if partes:
+                self._recordar_relojes([f for p in partes for f in p["sin_reloj"]])
+                g, previa = partes[0]["grupo"], (partes[0]["lectura"], previa[1], None)
+                ms = g["mensajes"]
+                n_cierres = len(partes)
+                if self._en_espera_por_error(g, ahora):
+                    return "espera"
+        conv = self.al.aclaracion(g["chat_id"], ms[0]["message_id"]) if self.aclaraciones else None
+        if conv and conv["estado"] == "esperando":
+            return "espera"                                               # el bot le preguntó algo al autor y espera su respuesta
+        if n_cierres > 1:
+            log(f"El lote de {self._quien(g)} trae {n_cierres} cierres; se atiende primero el de las fotos {', '.join('#' + str(m['message_id']) for m in ms if m['adjunto'] == 'photo')}.")
 
         bolsa = self._bolsa(ahora)
-        previa = PR.obtener_lectura(g, self.al, self.reglas.zona, self.ejecutor, self.cache)
         notas, forzar = [], None
         if conv:                                                          # el autor ya contestó (o no contestó a tiempo): se vuelve a evaluar con eso
             previa, fallo = self._con_respuesta(g, conv, previa)
@@ -344,6 +388,11 @@ class Vivo:
         self.al.latido_lectura(ahora)
         hechos = 0
         self._aplicar_reenvios(ahora)
+        if self.voz:
+            try:
+                self.voz.ciclo(ahora)
+            except Exception as e:
+                log(f"ERROR en la transcripción de voz: {type(e).__name__}: {e}")
         if self.aclaraciones:
             try:
                 self.aclaraciones.avanzar(ahora, log)
@@ -389,10 +438,21 @@ def correr(entorno=os.environ, parar=lambda: False):
     recordar = (entorno.get("IA_RECORDATORIOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
     aclarar = (entorno.get("IA_ACLARACIONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
     gastos = (entorno.get("IA_GASTOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
-    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar, aclarar=aclarar, gastos=gastos)
-    intervalo = float(entorno.get("IA_INTERVALO_SEG") or 20)
+    botones = (entorno.get("IA_BOTONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
+    rapidos = [x.strip() for x in (entorno.get("GASTO_RAPIDOS") or "").split(";") if x.strip()] or None
+    espera = float(entorno.get("IA_ESPERA_SEG") or 20)
+    motor_voz = None
+    if (entorno.get("IA_VOZ") or "si").strip().lower() not in ("no", "0", "false", "apagado"):
+        if VZ.Whisper.instalado():
+            motor_voz = VZ.Whisper(entorno.get("IA_VOZ_MODELO") or "small", os.path.join(entorno.get("DB_DIR", "/datos"), "lector_ia", "whisper"), entorno.get("IA_VOZ_IDIOMA") or "es")
+            motor_voz.precalentar(log)
+        else:
+            log("AVISO: Whisper no está instalado en esta imagen; las notas de voz no se transcriben (se ignoran).")
+    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar, aclarar=aclarar, gastos=gastos,
+                espera_seg=espera, botones=botones, gasto_rapidos=rapidos, voz=motor_voz)
+    intervalo = float(entorno.get("IA_INTERVALO_SEG") or 5)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
-        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte se lee cuando pasan {reglas.ventana_seg / 60:g} min sin mensajes nuevos.")
+        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte se lee cuando pasan {espera:g} s sin mensajes nuevos (los mensajes se agrupan si llegan con menos de {reglas.ventana_seg / 60:g} min entre sí). Botones en las preguntas de gastos: {'sí' if botones else 'no'}. Notas de voz: {'sí (' + motor_voz.modelo + ')' if motor_voz else 'no'}.")
     while not parar():
         try:
             vivo.ciclo()

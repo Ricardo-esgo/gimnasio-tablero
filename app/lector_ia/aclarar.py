@@ -116,15 +116,17 @@ def fecha_del_autor(ejecutor, textos, hoy):
     return f if hoy - datetime.timedelta(days=60) <= f <= hoy else None
 
 
-def decir(almacen, chats, chat_id, texto, autor, responde_a):
-    """Pone en la cola de salida un mensaje al autor (el receptor lo escribe en el chat, respondiendo a su mensaje y mencionándolo)."""
+def decir(almacen, chats, chat_id, texto, autor, responde_a, botones=None):
+    """Pone en la cola de salida un mensaje al autor (el receptor lo escribe en el chat, respondiendo a su mensaje y mencionándolo).
+    Con `botones` (filas de [etiqueta, dato]) salen bajo el mensaje y solo le valen al autor."""
     texto, mencionar = _con_nombre(autor.get("nombre"), autor.get("id"), texto)
-    return almacen.encolar_salida(chats[chat_id]["alias"], texto, responde_a, mencionar)
+    return almacen.encolar_salida(chats[chat_id]["alias"], texto, responde_a, mencionar, botones, autor.get("id") if botones else None)
 
 
 class Aclaraciones:
     def __init__(self, almacen, chats, zona, reloj=AL.ahora_utc):
         self.al, self.chats, self.zona, self.reloj = almacen, chats, zona, reloj
+        self.voz_pendiente = lambda m: False                               # la lectura en vivo pone aquí «¿esta nota de voz aún no se transcribe?»
 
     # ---------- mensajes del bot
     def decir(self, chat_id, texto, autor, responde_a):
@@ -199,8 +201,8 @@ class Aclaraciones:
         self._ids_bot(d)
         propios = set(d["originales"]) | set(d["reclamados"])
         for m in self.al.con.execute("SELECT * FROM mensajes WHERE chat_id=? AND procesado=0 AND enviado_utc>? ORDER BY enviado_utc, message_id", (chat, enviada)).fetchall():
-            if m["message_id"] in propios:
-                continue
+            if m["message_id"] in propios or self.voz_pendiente(m):
+                continue                                                   # una nota de voz sin transcribir se queda para la próxima vuelta
             if m["responde_a"] in d["bot_ids"] or (d["autor"]["id"] and m["usuario_id"] == d["autor"]["id"]):
                 d["reclamados"].append(m["message_id"])
                 d["en_ronda"].append(m["message_id"])

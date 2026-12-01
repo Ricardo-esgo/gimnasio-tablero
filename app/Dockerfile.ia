@@ -16,7 +16,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && claude --version
 
 WORKDIR /app
-RUN pip install --no-cache-dir openpyxl==3.1.5
+# openpyxl para los Excel y faster-whisper para entender las notas de voz (trae su propio ffmpeg dentro de PyAV; el modelo se baja la primera vez que arranca el lector y se guarda en /datos/lector_ia/whisper)
+RUN pip install --no-cache-dir openpyxl==3.1.5 faster-whisper==1.1.1
 
 COPY . /app
 

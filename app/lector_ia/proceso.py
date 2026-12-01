@@ -47,9 +47,11 @@ def leer(grupo, almacen, zona, ejecutor, cache):
     if ruta and os.path.exists(ruta):
         with open(ruta, encoding="utf-8") as f:
             lectura, errores = CO.validar(json.load(f), [n for n, _ in fotos])
-        if errores:
+        if not errores:
+            return lectura, avisos
+        if ejecutor is None:
             raise ErrorLectura("la lectura guardada ya no cumple el contrato: " + "; ".join(errores[:5]))
-        return lectura, avisos
+        # con lector disponible: la lectura guardada es de otras fotos (al reporte llegó algo más); se lee otra vez
     if ejecutor is None:
         raise SinLectura(f"el reporte #{grupo['id']} no tiene lectura guardada")
     mensajes = [{"autor": m["usuario"], "hora": _hora(m, zona), "texto": m["texto"]} for m in grupo["mensajes"]]
@@ -163,6 +165,70 @@ def combinar_lecturas(vieja, nueva):
             "gastos": vieja["gastos"] + nueva["gastos"],
             "dudas": nueva["dudas"] + ([] if reemplaza else vieja["dudas"]),
             "explicacion": nueva.get("explicacion") or vieja.get("explicacion")}
+
+
+def _recortar(lectura, nombres, comprobantes_sin_asignar=False):
+    """La lectura de un lote reducida a las fotos de UN cierre."""
+    nota = [{"texto": "El lote traía varios cierres y comprobantes de pago: los comprobantes no se asignaron a ningún cierre; revisa el electrónico.",
+             "afecta_monto": True}] if comprobantes_sin_asignar else []
+    return {"fotos": [f for f in lectura["fotos"] if f["foto"] in nombres], "libretas": [l for l in lectura["libretas"] if l["foto"] in nombres],
+            "sistemas": [dict(s) for s in lectura["sistemas"] if s["foto"] in nombres], "comprobantes": [], "gastos": [], "dudas": nota,
+            "explicacion": lectura.get("explicacion")}
+
+
+def partir(grupo, lectura):
+    """Un lote que trae VARIOS cierres (varias parejas pantalla-libreta) -> [{"grupo", "lectura"}], uno por cierre y en orden de llegada, cada uno con sus
+    propios mensajes y sus propias fotos; None si es un solo cierre (o ninguna pareja está completa: ahí se pregunta lo que falta como siempre).
+    Los textos y las fotos que no son de ningún cierre (comprobantes, etc.) se quedan con el primero.
+    Dos pantallas con la MISMA fecha de reloj (las fotografiaron el mismo día) no distinguen un cierre de otro: esa fecha se descarta y manda la de la libreta.
+    Cada parte trae `sin_reloj`: las pantallas cuya fecha se descartó (quien llama lo recuerda, porque al atender el cierre siguiente esa foto ya viene sola)."""
+    libretas_l, _ = sin_libretas_repetidas(lectura["libretas"])
+    sistemas_l, _ = unir_pantallas(lectura["sistemas"], libretas_l)
+    pantallas = [{"foto": s["foto"], "fecha": s["fecha"], "montos": _montos_pantalla(s)} for s in sistemas_l]
+    libretas = [{"foto": l["foto"], "fecha": l["fecha"], "montos": _montos_libreta(l)} for l in libretas_l]
+    parejas = FE.emparejar(pantallas, libretas)
+    if len(parejas) < 2 or not any(p and l for p, l, _ in parejas):
+        return None
+    por_foto_l = {l["foto"]: l for l in lectura["libretas"]}
+    duplicadas = {}
+    for f in lectura["fotos"]:
+        if f.get("duplicada_de"):
+            duplicadas.setdefault(f["duplicada_de"], []).append(f["foto"])
+    relojes = [s["fecha"] for s in sistemas_l if s["fecha"]]
+    repetidos = {f for f in relojes if relojes.count(f) > 1}
+    por_nombre = {os.path.basename(m["foto"]): m for m in grupo["mensajes"] if m["foto"]}
+    nombres_pareja = []
+    for p, l, _ in parejas:
+        nombres = set()
+        for x in (p, l):
+            if x:
+                nombres.add(x["foto"])
+        if p:
+            nombres |= set((next((s for s in sistemas_l if s["foto"] == p["foto"]), {}) or {}).get("fotos_unidas", []))
+        if l:                                                         # la misma hoja fotografiada otra vez (con su corrección) va con su pareja
+            nombres |= {x["foto"] for x in lectura["libretas"] if x["foto"] != l["foto"] and x["lineas"] and _clave_lineas(x) == _clave_lineas(por_foto_l[l["foto"]])}
+        for n in list(nombres):
+            nombres |= set(duplicadas.get(n, []))
+        nombres_pareja.append(nombres)
+    suyos = [[m for n, m in por_nombre.items() if n in nombres] for nombres in nombres_pareja]
+    llegada = lambda m: (m["enviado_utc"], m["message_id"])
+    orden = sorted(range(len(parejas)), key=lambda i: min((llegada(m) for m in suyos[i]), default=("9999", 0)))
+    asignados = {m["message_id"] for ms in suyos for m in ms}
+    resto = [m for m in grupo["mensajes"] if m["message_id"] not in asignados]
+    partes = []
+    for lugar, i in enumerate(orden):
+        mensajes = sorted(suyos[i] + (resto if lugar == 0 else []), key=llegada)
+        if not mensajes:
+            continue
+        rec = _recortar(lectura, nombres_pareja[i], comprobantes_sin_asignar=bool(lugar == 0 and lectura["comprobantes"]))
+        sin_reloj = []
+        for sis in rec["sistemas"]:
+            if sis["fecha"] in repetidos:
+                sis["fecha"] = None
+                sin_reloj.append(sis["foto"])
+        partes.append({"grupo": {"id": mensajes[0]["message_id"], "chat_id": grupo["chat_id"], "mensajes": mensajes, "dueno": grupo["dueno"]}, "lectura": rec,
+                       "sin_reloj": sin_reloj})
+    return partes if len(partes) > 1 else None
 
 
 def procesar_reporte(grupo, almacen, reglas, ejecutor=None, existentes=(), cache=None, bolsa=(), previa=None, forzar_fechas=None, aclaraciones=()):

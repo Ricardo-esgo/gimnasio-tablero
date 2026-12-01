@@ -34,7 +34,13 @@ CREATE TABLE IF NOT EXISTS enviados (
 );
 CREATE TABLE IF NOT EXISTS salida (               -- lo que otros contenedores (la lectura) piden que el bot escriba; solo el receptor tiene el token
     id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL, texto TEXT NOT NULL,
-    responde_a INTEGER, mencionar TEXT, creado_utc TEXT NOT NULL, enviado_utc TEXT, error TEXT, message_id_enviado INTEGER
+    responde_a INTEGER, mencionar TEXT, creado_utc TEXT NOT NULL, enviado_utc TEXT, error TEXT, message_id_enviado INTEGER,
+    botones TEXT,                       -- JSON [[[etiqueta, dato], ...], ...]: filas de botones bajo el mensaje (opcional)
+    solo_usuario INTEGER                -- id de Telegram de la única persona cuyos botones valen (opcional)
+);
+CREATE TABLE IF NOT EXISTS pulsaciones (          -- botones que alguien pulsó en un mensaje del bot (las guarda el receptor, las lee la lectura)
+    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,   -- message_id = el mensaje del bot
+    dato TEXT NOT NULL, etiqueta TEXT, usuario_id INTEGER, recibido_utc TEXT NOT NULL, procesada INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS aclaraciones (         -- conversaciones del bot con el autor de un reporte (ver lector_ia/aclarar.py)
     chat_id INTEGER NOT NULL, clave INTEGER NOT NULL,                 -- clave = primer mensaje del reporte
@@ -84,8 +90,12 @@ class Almacen:
         for col in ("error_lectura", "alertado_utc"):          # bases creadas con una versión anterior
             if col not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
                 self.con.execute(f"ALTER TABLE mensajes ADD COLUMN {col} TEXT")
-        if "message_id_enviado" not in [r["name"] for r in self.con.execute("PRAGMA table_info(salida)")]:
-            self.con.execute("ALTER TABLE salida ADD COLUMN message_id_enviado INTEGER")
+        columnas_salida = [r["name"] for r in self.con.execute("PRAGMA table_info(salida)")]
+        for col, tipo in (("message_id_enviado", "INTEGER"), ("botones", "TEXT"), ("solo_usuario", "INTEGER")):
+            if col not in columnas_salida:
+                self.con.execute(f"ALTER TABLE salida ADD COLUMN {col} {tipo}")
+        if "transcripcion" not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
+            self.con.execute("ALTER TABLE mensajes ADD COLUMN transcripcion TEXT")      # lo que dijo una nota de voz (la escribe la lectura)
 
     # ---- estado (último update_id procesado)
     def ultimo_update(self):
@@ -129,6 +139,11 @@ class Almacen:
     def fotos_sin_descargar(self, limite=20):
         return self.con.execute("SELECT * FROM mensajes WHERE file_id IS NOT NULL AND foto IS NULL "
                                 "AND (foto_error IS NULL OR (foto_error NOT LIKE 'grande%' AND foto_error != 'purgada')) ORDER BY enviado_utc LIMIT ?", (limite,)).fetchall()
+
+    def guardar_transcripcion(self, chat_id, message_id, transcripcion, texto=None):
+        """Lo que dijo una nota de voz. Con `texto` ese pasa a ser el texto del mensaje (para que todo lo demás lo lea como si lo hubieran escrito);
+        una transcripción vacía quiere decir «no se entendió»."""
+        self.con.execute("UPDATE mensajes SET transcripcion=?, texto=COALESCE(?, texto) WHERE chat_id=? AND message_id=?", (transcripcion, texto, chat_id, message_id))
 
     def poner_foto(self, chat_id, message_id, ruta, error=None):
         self.con.execute("UPDATE mensajes SET foto=?, foto_error=? WHERE chat_id=? AND message_id=?", (ruta, error, chat_id, message_id))
@@ -265,10 +280,32 @@ class Almacen:
                          (chat_id, message_id, responde_a, texto, iso(ahora_utc())))
 
     # ---- cola de salida: la lectura (que no tiene el token) pide, el receptor escribe
-    def encolar_salida(self, alias, texto, responde_a=None, mencionar=None):
-        """`mencionar` = (id de Telegram, nombre) o None. Devuelve el id de la salida (para saber después qué mensaje de Telegram fue)."""
-        return self.con.execute("INSERT INTO salida (alias, texto, responde_a, mencionar, creado_utc) VALUES (?,?,?,?,?)",
-                                (alias, texto, responde_a, json.dumps(list(mencionar)) if mencionar else None, iso(ahora_utc()))).lastrowid
+    def encolar_salida(self, alias, texto, responde_a=None, mencionar=None, botones=None, solo_usuario=None):
+        """`mencionar` = (id de Telegram, nombre) o None. `botones` = filas de [etiqueta, dato] que se muestran bajo el mensaje; `solo_usuario` = a quién
+        le valen. Devuelve el id de la salida (para saber después qué mensaje de Telegram fue)."""
+        return self.con.execute("INSERT INTO salida (alias, texto, responde_a, mencionar, creado_utc, botones, solo_usuario) VALUES (?,?,?,?,?,?,?)",
+                                (alias, texto, responde_a, json.dumps(list(mencionar)) if mencionar else None, iso(ahora_utc()),
+                                 json.dumps(botones, ensure_ascii=False) if botones else None, solo_usuario)).lastrowid
+
+    # ---- botones pulsados
+    def guardar_pulsacion(self, chat_id, message_id, dato, etiqueta, usuario_id):
+        self.con.execute("INSERT INTO pulsaciones (chat_id, message_id, dato, etiqueta, usuario_id, recibido_utc) VALUES (?,?,?,?,?,?)",
+                         (chat_id, message_id, dato, etiqueta, usuario_id, iso(ahora_utc())))
+
+    def pulsaciones_nuevas(self, chat_id, message_ids):
+        """Botones pulsados (sin atender) en esos mensajes del bot, del más viejo al más nuevo."""
+        if not message_ids:
+            return []
+        marcas = ",".join("?" * len(message_ids))
+        return [dict(f) for f in self.con.execute(
+            f"SELECT * FROM pulsaciones WHERE procesada=0 AND chat_id=? AND message_id IN ({marcas}) ORDER BY id", (chat_id, *message_ids))]
+
+    def marcar_pulsacion(self, id_):
+        self.con.execute("UPDATE pulsaciones SET procesada=1 WHERE id=?", (id_,))
+
+    def salida_por_mensaje(self, alias, message_id):
+        f = self.con.execute("SELECT * FROM salida WHERE alias=? AND message_id_enviado=?", (alias, message_id)).fetchone()
+        return dict(f) if f else None
 
     def salida(self, id_):
         f = self.con.execute("SELECT * FROM salida WHERE id=?", (id_,)).fetchone()
