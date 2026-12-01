@@ -133,8 +133,8 @@ Leer fotos de verdad requiere la imagen `…-ia` (`app/Dockerfile.ia`: la misma 
 ### En vivo (`python -m lector_ia --vivo`, es lo que corre el servicio `lector-ia`)
 
 Toma los reportes que `lector-telegram` va guardando y, cuando pasan `IA_ESPERA_SEG` segundos (20 por omisión) sin mensajes nuevos de ese reporte y sus fotos y notas de voz ya están descargadas y transcritas, los lee con Claude, hace las cuentas y los registra.
-- `IA_MODO=sombra` (por omisión): no toca el tablero; cada cierre que registraría se agrega a `lector_ia/sombra.jsonl` y se escribe en el registro (`docker logs lector-ia`). Sirve para compararlo con tu captura manual.
-- `IA_MODO=real`: lo manda por la API (`API_URL`, `API_TOKEN` = la clave de escritura). Un repetido (409) no es error; si el tablero está apagado se reintenta.
+- `IA_MODO=sombra` (para probar): no toca el tablero; cada cierre que registraría se agrega a `lector_ia/sombra.jsonl` y se escribe en el registro (`docker logs lector-ia`). Sirve para compararlo con tu captura manual.
+- `IA_MODO=real` (por omisión): lo manda por la API (`API_URL`, por omisión `http://tablero:8080`; la clave de escritura la toma sola de `<datos>/secretos/`, donde el tablero la guardó, salvo que la definas en `API_TOKEN`). Un repetido (409) no es error; si el tablero está apagado se reintenta.
 - Si Claude falla se reintenta a 1, 5 y 15 min; si sigue fallando se avisa en el chat `operaciones` (la lectura no tiene el token del bot: pide el aviso por una cola y `lector-telegram` lo escribe) y el reporte queda pendiente con sus fotos.
 - Los avisos de pago de un mensaje aparte se guardan unos días y se suman al cierre de su fecha y turno.
 - **Turno de cada cierre, por niveles:** (1) el nombre escrito arriba de la libreta, junto al fondo (Jeremy = M, Rodolfo = V; tolera «jeremmy», «Jeremy Ruiz»; con dos nombres, el que está arriba de los datos); si no hay o no se reconoce, (2) QA: marca «J »/«R » o quien lo manda; producción: quien lo manda (Telegram); y (3) la hora de llegada (QA: minutos 40 a 50 = V; producción: 21:30 a 23:30 = V, lo demás M). Si el turno sale de la hora, o contradice a quien lo mandó, el cierre queda en amarillo con la nota.
@@ -148,6 +148,7 @@ Toma los reportes que `lector-telegram` va guardando y, cuando pasan `IA_ESPERA_
   - **`@gasto detalle`**: botones de tipo (los valores únicos de la tabla de gastos más los tipos base), concepto escrito, botones de forma de pago (Efectivo / Tarjeta / Transferencia) y monto escrito. Revisado 0, verde.
   - `@gasto 350 zorro efectivo` (con datos) sigue funcionando: Claude lo interpreta y solo pregunta lo que falte. Los botones solo los puede pulsar quien mandó el gasto; si alguien más los pulsa, el bot le avisa que la pregunta es de otra persona. Con `IA_BOTONES=no` las mismas preguntas salen con opciones numeradas por texto. Recordatorio a los 20 min y a los 40 min se registra en amarillo con lo que haya (tipo «Por clasificar» si faltó; sin monto no se puede registrar y se avisa en operaciones). Un gasto cuyo registro falla se reintenta a 1, 5 y 15 min y después aparece en Revisión → «error tablero» (con Reenviar), igual que los cierres.
 - **Varios cierres en un mismo lote de fotos**: si en un mismo lote llegan, por ejemplo, 2 libretas y 2 pantallas del sistema, el lector las empareja por el monto más cercano (la pantalla con la libreta cuyo total se parece más), atiende el cierre que llegó primero con el flujo normal (pregunta al autor si hace falta → registro) y después el siguiente, uno a la vez. Cada cierre toma su fecha de su propia libreta; si dos pantallas muestran el mismo reloj de Windows, ese reloj no se usa para ninguno; y un cierre sin ninguna fecha visible toma el día en que llegó y queda en amarillo (no hereda la fecha del otro). El lector procesa un lote cuando lleva `IA_ESPERA_SEG` segundos (20 por omisión) sin mensajes nuevos, revisando cada `IA_INTERVALO_SEG` (5).
+- **Salud y avisos a un monitor.** Los tres servicios traen el `healthcheck` dentro de la imagen (60 s / 10 s / 3 reintentos / 120 s de arranque; `docker ps` los marca `healthy` o `unhealthy`): el tablero consulta `/salud`, el receptor mira su propio latido y el lector con Claude mira que haya dado señales de vida en los últimos 15 min (`python -m lector_ia --salud`; termina con 0 si está sano). Además, cada servicio puede avisar por sí solo a un monitor externo (por ejemplo un monitor tipo *push* de Uptime Kuma) con `MONITOR_PUSH_URL` en cada servicio (en el compose de ejemplo se llena desde `MONITOR_PUSH_URL_TABLERO`, `MONITOR_PUSH_URL_RECEPTOR` y `MONITOR_PUSH_URL_LECTOR_IA` del `.env`; vacía = no se avisa; `MONITOR_PUSH_SEG`, 60 por omisión, es cada cuánto). El aviso es una petición saliente y solo se manda mientras el servicio está sano: si se traba, se cae o el servidor se apaga, los avisos se detienen y el monitor da la alarma al vencer su plazo (pon en el monitor un plazo mayor, p. ej. 150 s). No se abre ningún puerto y la dirección, que lleva una clave, nunca se escribe en el log. Si el monitor no responde, se anota una vez y se sigue intentando.
 - **Notas de voz** (`IA_VOZ`, «no» las apaga): se transcriben con Whisper (`faster-whisper`, modelo `IA_VOZ_MODELO`, «small» por omisión) dentro del contenedor `-ia`; el audio no sale de tu NAS. La primera vez que arranca el lector baja el modelo (~500 MB) a `lector_ia/whisper` dentro de la carpeta de datos y lo conserva; mientras carga, las notas esperan. La transcripción pasa a ser el texto del mensaje, así que sirve en todos lados: como respuesta a una aclaración de un cierre, para responder las preguntas del gasto (concepto, monto), como explicación dentro de un lote de fotos y como inicio de gasto: una nota que empieza con «gasto» o «arroba gasto» se toma como `@gasto`. Si Whisper no entiende (silencio, ruido, poca seguridad) el bot le pide al autor que la repita o la escriba; si falla tres veces se avisa en el grupo de operaciones. Corre en CPU: una nota de 10 s tarda unos segundos con «small».
 - **Reportes que no se pudieron registrar:** quedan en la tabla `registro_errores` (dentro de `telegram/mensajes.db`) con su número de intentos. Un admin los ve en **Revisión → Tabla: Error tablero** (se actualiza cada 10 s), con **Reenviar** por reporte o **Reenviar todo**: reinicia el contador y la lectura lo intenta en su siguiente vuelta (unos 20 s). Al registrarse sale de la lista.
 - Mensajes de chats que no son de cierres (gastos, por ahora) se marcan como atendidos sin leerlos: los gastos son una etapa posterior.
@@ -165,7 +166,7 @@ Toma los reportes que `lector-telegram` va guardando y, cuando pasan `IA_ESPERA_
 
 1. En la carpeta de datos (`DB_KPIS`) deja tu `Data_Base.xlsx` (el original no se modifica nunca).
 2. La carpeta debe poder **escribirse** por el usuario del contenedor. Por SSH: `chown -R 1007:1007 /ruta/DB_KPIS` (o ajusta `PUID`/`PGID`).
-3. En `.env`: `DATOS_RUTA_HOST` (antes `EXCEL_RUTA_HOST`), `API_TOKEN_ESCRITURA`, `API_TOKEN_LECTURA` (opcional) y el resto como antes.
+3. En `.env`: `DATOS_RUTA_HOST` (antes `EXCEL_RUTA_HOST`) y el resto como en `.env.example`. Las claves de la API y de la sesión se crean solas la primera vez (ver «Variables de entorno»).
 4. Publica la imagen (ver abajo) y arranca: `docker compose pull && docker compose up -d`.
 5. Con la base vacía, el contenedor la llena solo desde el Excel y deja el informe en `docker compose logs tablero`: cierres, gastos y metas importados,
    cierres que sumaban 0 (se omiten) y las filas cuyo Total no cuadraba. **Los usuarios conservan su contraseña**; Ricardo queda `admin` y los demás `user`.
@@ -189,26 +190,21 @@ El flujo es el de siempre: subes el código a GitHub, GitHub Actions compila la 
 
 Probar en tu computadora sin GitHub: `docker compose -f docker-compose.yml -f docker-compose.local.yml up --build`.
 
-## Variables de entorno
+## Variables de entorno y valores por omisión
 
-| Variable (.env) | Para qué sirve |
-|---|---|
-| `IMAGEN` (obligatoria) | Imagen publicada en GitHub |
-| `DATOS_RUTA_HOST` (obligatoria) | Carpeta del servidor con la base, los respaldos y el Excel inicial. Con permiso de escritura |
-| `EXCEL_ARCHIVO` | Excel con el que se llena la base la primera vez (por omisión `Data_Base.xlsx`) |
-| `DB_ARCHIVO` | Nombre de la base (por omisión `kpis.db`) |
-| `SESSION_SECRET` | Firma las sesiones. Si falta, se cierran al reiniciar |
-| `API_TOKEN_ESCRITURA` / `API_TOKEN_LECTURA` | Claves de la API. Sin la de escritura, la API de carga está apagada |
-| `SESSION_HORAS`, `COOKIE_SECURE`, `PUERTO`, `TZ` | Duración de sesión, HTTPS, puerto publicado, zona horaria |
-| `COOKIE_NOMBRE` | Nombre de la cookie de sesión (por omisión `sesion_gimnasio`). **Ponle uno distinto a cada instalación que comparta servidor** (QA y producción en puertos distintos): el navegador no separa las cookies por puerto y cada inicio de sesión sacaría de la otra |
-| `RESPALDO_HORAS`, `RESPALDOS_CONSERVAR` | Frecuencia y cantidad de respaldos (0 horas = sin respaldos) |
-| `PUID` / `PGID` | Usuario y grupo del contenedor (en tu servidor, 1007:1007) |
+La lista completa, con el valor por omisión de cada variable, cuáles se pueden omitir y su significado en cada servicio, está en **`VARIABLES.md`**. El resumen:
+
+- **Casi todo tiene valor por omisión dentro de la imagen**, así que el compose solo declara lo que no puede adivinar: imagen, carpeta de datos, puerto, y los secretos propios de cada ambiente (token del bot, token de Claude, `TG_CHATS`). Una variable vacía (`X: ${X:-}`) es lo mismo que una que no existe.
+- **`SERVICIO` decide qué corre cada contenedor** (`tablero`, `telegram` o `ia`), tanto el proceso (`command`) como el chequeo de salud. La imagen normal arranca `tablero` y la `-ia` arranca `ia`; el receptor usa la imagen normal con `SERVICIO: telegram`. Un `command:` o `healthcheck:` escrito en el compose manda sobre el de la imagen; `healthcheck: {disable: true}` lo apaga y declarar solo un campo (`start_period: 300s`) cambia ese y deja los demás.
+- **Claves que se crean solas** (`SESSION_SECRET`, `API_TOKEN_ESCRITURA`, `API_TOKEN_LECTURA`): si no las defines, el tablero crea una de 32 bytes aleatorios la primera vez y la guarda en `<datos>/secretos/` (solo legible por el usuario del contenedor). Las de la API se muestran en el log solo esa vez; la de sesión no se muestra. El lector con Claude lee la de escritura de ese mismo archivo. Una clave definida en el compose manda sobre el archivo.
+- **Sesión deslizante** (`SESSION_MINUTOS`, 30 por omisión): la sesión se renueva con cada acción de la persona y se cierra tras ese tiempo de inactividad. Las actualizaciones automáticas de la pantalla no cuentan como actividad. `SESSION_HORAS` ya no existe.
+- **`COOKIE_SECURE` vale `true` por omisión**: la sesión solo funciona por HTTPS (o desde `localhost`). Mientras entres por `http://IP:puerto` define `COOKIE_SECURE: "false"` en el compose del tablero.
 
 ## Seguridad
 
 - Los datos solo se entregan a quien tiene sesión; el usuario se vuelve a comprobar contra la base en cada consulta. Las funciones de administración se validan en el servidor, no solo se esconden en la pantalla.
 - Sesión en cookie firmada, `HttpOnly` y `SameSite=Strict`; las operaciones que envían datos exigen contenido JSON. Cinco intentos fallidos de login desde una dirección la bloquean un minuto.
-- La API usa claves distintas a las contraseñas y se bloquea tras claves incorrectas. No expongas el puerto a Internet: úsalo en tu red o por Tailscale. Si abres el tablero fuera, ponle delante un proxy con HTTPS y `COOKIE_SECURE=true`.
+- La API usa claves distintas a las contraseñas y se bloquea tras claves incorrectas. No expongas el puerto a Internet: úsalo en tu red o por Tailscale. Si abres el tablero fuera, ponle delante un proxy con HTTPS (con `COOKIE_SECURE` en `true`, que ya es el valor por omisión).
 - El hash SHA-256 sin sal de una contraseña corta se puede adivinar si alguien obtiene la base. Usa contraseñas largas y distintas.
 - Cada alta, cambio y eliminación hecha en pantalla o por API queda en la tabla `historial` con usuario, hora y lo que había antes.
 

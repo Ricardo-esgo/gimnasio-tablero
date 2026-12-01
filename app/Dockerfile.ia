@@ -21,5 +21,11 @@ RUN pip install --no-cache-dir openpyxl==3.1.5 faster-whisper==1.1.1
 
 COPY . /app
 
+# Qué corre lo decide SERVICIO (aquí «ia» por omisión; ver arranque.py). Un `command:` o un `healthcheck:` del compose siguen mandando sobre estos.
+# Para solo tener la imagen quieta (simulaciones con `docker exec`): command: ["sleep", "infinity"]
+ENV SERVICIO=ia \
+    TZ=America/Mexico_City
+
 # Nada de puertos: este contenedor no sirve páginas
-CMD ["sleep", "infinity"]
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 CMD ["python", "salud.py"]
+CMD ["python", "arranque.py"]

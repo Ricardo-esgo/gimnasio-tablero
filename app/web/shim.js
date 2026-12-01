@@ -73,11 +73,11 @@
     dibujarTodo();
   }
 
-  async function cargar() {
+  async function cargar(auto) {
     if (enVuelo) { otraVez = true; return; }
     enVuelo = true;
     try {
-      const resp = await fetch('/api/datos', { cache: 'no-store', credentials: 'same-origin' });
+      const resp = await fetch('/api/datos', { cache: 'no-store', credentials: 'same-origin', headers: auto ? { 'X-Sondeo': '1' } : {} });
       if (resp.status === 401) {
         estado = 'auth';
         window.dispatchEvent(new CustomEvent('dash:sesion-vencida'));
@@ -143,6 +143,6 @@
     let ancho = 0;
     new ResizeObserver((e) => { const w = Math.round(e[0].contentRect.width); if (w !== ancho) { ancho = w; volver(); } }).observe(document.documentElement);
   }
-  setInterval(() => { if (estado !== 'auth' && !document.hidden) cargar(); }, INTERVALO_MS);
+  setInterval(() => { if (estado !== 'auth' && !document.hidden) cargar(true); }, INTERVALO_MS);   // consulta automática: no cuenta como actividad (X-Sondeo)
   document.addEventListener('visibilitychange', () => { if (!document.hidden && estado !== 'auth') cargar(); });
 })();

@@ -2,12 +2,13 @@ import os
 import sqlite3
 import sys
 
+import config as CF
 from . import receptor
 
 
 def ver(n):
     """Muestra los últimos mensajes guardados (para revisar en QA qué está llegando)."""
-    ruta = os.path.join(os.environ.get("DB_DIR", "/datos"), "telegram", "mensajes.db")
+    ruta = os.path.join(CF.texto("DB_DIR", "/datos"), "telegram", "mensajes.db")
     if not os.path.exists(ruta):
         sys.exit("Todavía no hay mensajes guardados.")
     con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
@@ -24,7 +25,7 @@ def ver(n):
 def grupos(n):
     """Muestra los últimos reportes de cierre (mensajes agrupados por la regla de 2 minutos), su dueño y su turno."""
     from . import grupos as GR
-    ruta = os.path.join(os.environ.get("DB_DIR", "/datos"), "telegram", "mensajes.db")
+    ruta = os.path.join(CF.texto("DB_DIR", "/datos"), "telegram", "mensajes.db")
     if not os.path.exists(ruta):
         sys.exit("Todavía no hay mensajes guardados.")
     con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)

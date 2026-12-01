@@ -1,72 +1,64 @@
+# Compose mínimo. Cada servicio solo declara lo que NO puede adivinar: imagen, carpeta de datos, puertos y secretos propios.
+# Todo lo demás tiene un valor por omisión dentro de la imagen (qué proceso corre lo decide SERVICIO; el chequeo de salud ya viene en la imagen).
+# Las variables opcionales están abajo, comentadas, con su valor por omisión: descomenta solo la que quieras cambiar.
+# Lista completa y significado de cada una: VARIABLES.md.
+#
+# Para apagar el chequeo de salud de un servicio:   healthcheck: { disable: true }
+# Para cambiar solo un valor del chequeo:           healthcheck: { start_period: 300s }   (los demás se heredan de la imagen)
+
 services:
   tablero:
-    # Imagen publicada en GitHub (ver README). Cambia IMAGEN en .env por la tuya.
     image: ${IMAGEN:?Define IMAGEN en el archivo .env (por ejemplo ghcr.io/tu-usuario/gimnasio-tablero:latest)}
     pull_policy: always
     container_name: tablero-gimnasio
     restart: unless-stopped
-    # Usuario con el que corre el contenedor. Debe poder LEER Y ESCRIBIR la carpeta de datos.
-    user: "${PUID:-1007}:${PGID:-1007}"
+    user: "${PUID:-1007}:${PGID:-1007}"                # debe poder LEER Y ESCRIBIR la carpeta de datos
     ports:
       - "${PUERTO:-8080}:8080"
     environment:
-      DB_DIR: /datos                                   # ruta dentro del contenedor (no se cambia)
-      DB_FILE: ${DB_ARCHIVO:-kpis.db}                  # nombre de la base de datos
-      EXCEL_INICIAL: /datos/${EXCEL_ARCHIVO:-Data_Base.xlsx}   # solo se usa la primera vez, si la base está vacía
-      SESSION_SECRET: ${SESSION_SECRET:-}              # texto largo y secreto; sin él, las sesiones se cierran al reiniciar
-      SESSION_HORAS: ${SESSION_HORAS:-12}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}           # true si entras por HTTPS
-      COOKIE_NOMBRE: ${COOKIE_NOMBRE:-sesion_gimnasio}   # distinto en cada instalación del mismo servidor (QA / producción)
-      API_TOKEN_ESCRITURA: ${API_TOKEN_ESCRITURA:-}    # clave para cargar cierres y gastos por la API; vacía = API apagada
-      API_TOKEN_LECTURA: ${API_TOKEN_LECTURA:-}        # clave opcional solo para consultar
-      RESPALDO_HORAS: ${RESPALDO_HORAS:-24}
-      RESPALDOS_CONSERVAR: ${RESPALDOS_CONSERVAR:-14}
-      TZ: ${TZ:-America/Mexico_City}
+      COOKIE_SECURE: "false"                           # QUÍTALA cuando entres por HTTPS (proxy). Por omisión es true: la sesión solo funciona por HTTPS
+      # SESSION_SECRET:                                (si no la defines se crea sola y se guarda en <datos>/secretos)
+      # API_TOKEN_ESCRITURA:                           (ídem; se muestra en el log la primera vez)
+      # API_TOKEN_LECTURA:                             (ídem)
+      # SESSION_MINUTOS: "30"                          minutos de sesión desde la última actividad
+      # COOKIE_NOMBRE: sesion_gimnasio                 distinto si QA y producción se abren desde el mismo nombre de servidor
+      # EXCEL_INICIAL: Data_Base.xlsx                  solo se usa si la base está vacía
+      # DB_FILE: kpis.db
+      # RESPALDO_HORAS: "24"
+      # RESPALDOS_CONSERVAR: "14"
+      # TZ: America/Mexico_City
+      # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_TABLERO:-} dirección «push» de tu monitor (Uptime Kuma)
     volumes:
-      # CARPETA del servidor donde vive la base (y donde está el Excel inicial). Obligatoria y con permiso de escritura.
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env (carpeta de datos del servidor)}:/datos
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/salud', timeout=3)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
 
   # Receptor de Telegram (opcional). Se enciende con:  docker compose --profile telegram up -d
   lector-telegram:
     profiles: ["telegram"]
-    image: ${IMAGEN:?Define IMAGEN en el archivo .env}
+    image: ${IMAGEN:?Define IMAGEN en el archivo .env}      # la misma imagen del tablero
     pull_policy: always
     container_name: lector-telegram
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
-    command: ["python", "-m", "lector_tg"]
-    dns: ["1.1.1.1", "8.8.8.8"]   # si el DNS del NAS (p. ej. Tailscale) no llega a los contenedores
+    dns: ["1.1.1.1", "8.8.8.8"]                        # si el DNS del NAS (p. ej. Tailscale) no llega a los contenedores
     environment:
-      DB_DIR: /datos
+      SERVICIO: telegram                               # lo que lo distingue del tablero
       TG_TOKEN: ${TG_TOKEN:-}                          # token del bot DE ESTE ambiente; solo vive en .env
       TG_CHATS: ${TG_CHATS:-}                          # id=alias:tipos;id=alias:tipos (vacío = solo descubrir chats)
-      TG_CONSERVAR_DIAS: ${TG_CONSERVAR_DIAS:-1}                # días que se guarda una foto YA procesada
-      TG_CONSERVAR_MENSAJES_DIAS: ${TG_CONSERVAR_MENSAJES_DIAS:-30}  # días que se guarda el texto del mensaje
-      TG_ALERTA_HORAS: ${TG_ALERTA_HORAS:-}             # horas sin registrar antes de avisar (vacío = lo mismo que TG_CONSERVAR_DIAS)
-      TG_ALERTAS_ALIAS: ${TG_ALERTAS_ALIAS:-operaciones} # alias del chat donde se publican las alertas
-      TG_FOTOS_MAX_MB: ${TG_FOTOS_MAX_MB:-1024}
-      TG_AMBIENTE: ${TG_AMBIENTE:-}                    # «qa» = una hora vale un día (retención, avisos) y turnos por marca J/R
       TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}      # turno fijo por persona, p. ej. Jeremy=M;Rodolfo=V
-      TG_QA_SIMULAR_LECTURA: ${TG_QA_SIMULAR_LECTURA:-} # solo QA: 1 = finge que la lectura con Claude está viva (prueba los avisos)
-      TG_FOTOS_DIR: ${TG_FOTOS_DIR:-}                  # /fotos si las fotos van a otro disco (ver TG_FOTOS_RUTA_HOST)
-      TZ: ${TZ:-America/Mexico_City}
+      # TG_AMBIENTE: produccion                        «qa» = una hora vale un día y turnos por marca J/R
+      # TG_CONSERVAR_DIAS: "1"                         días que se guarda una foto YA procesada
+      # TG_CONSERVAR_MENSAJES_DIAS: "30"
+      # TG_FOTOS_MAX_MB: "1024"
+      # TG_ALERTA_HORAS:                               (vacío = lo mismo que TG_CONSERVAR_DIAS)
+      # TG_ALERTAS_ALIAS: operaciones
+      # TG_QA_SIMULAR_LECTURA: "1"                     solo QA
+      # TG_FOTOS_DIR: /fotos                           si las fotos van a otro disco (y descomenta el segundo volumen)
+      # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_RECEPTOR:-}
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos
-      - ${TG_FOTOS_RUTA_HOST:-/tmp}:/fotos
-    healthcheck:
-      test: ["CMD", "python", "-m", "lector_tg", "--salud"]
-      interval: 60s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
+      # - ${TG_FOTOS_RUTA_HOST}:/fotos
 
   # Lector con Claude (opcional). Se enciende con:  docker compose --profile ia up -d
-  # Por ahora solo queda disponible para la simulación:  docker exec lector-ia python -m lector_ia --simular /datos/replay_nov --leer claude
   lector-ia:
     profiles: ["ia"]
     image: ${IMAGEN_IA:?Define IMAGEN_IA en el archivo .env}
@@ -74,27 +66,23 @@ services:
     container_name: lector-ia
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
-    command: ["python", "-m", "lector_ia", "--vivo"]
     environment:
-      DB_DIR: /datos
-      HOME: /datos/lector_ia/home                       # Claude Code guarda ahí su configuración
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
-      IA_MODELO: ${IA_MODELO:-}
-      IA_MODO: ${IA_MODO:-sombra}                        # sombra = lee y calcula sin tocar el tablero; real = registra por la API
-      IA_INTERVALO_SEG: ${IA_INTERVALO_SEG:-5}           # cada cuántos segundos revisa si hay algo nuevo
-      IA_ESPERA_SEG: ${IA_ESPERA_SEG:-20}                # un lote de fotos se procesa cuando lleva este tiempo sin mensajes nuevos (antes eran 5 min)
-      IA_RECORDATORIOS: ${IA_RECORDATORIOS:-si}          # el bot pide en el grupo de cierres el cierre que falta (no = apagado)
-      IA_ACLARACIONES: ${IA_ACLARACIONES:-si}            # si un cierre quedaría en rojo, el bot le pregunta primero al autor (no = apagado)
-      IA_GASTOS: ${IA_GASTOS:-si}                        # gastos con el bot: «@gasto», «@gasto detalle» o la foto de un ticket (no = apagado)
-      IA_BOTONES: ${IA_BOTONES:-si}                      # las preguntas de gastos salen con botones (no = opciones numeradas por texto)
-      GASTO_RAPIDOS: ${GASTO_RAPIDOS:-}                  # botones del «@gasto» a secas, separados por «;» (vacío = 2 x agua;1 x agua;papel de baño)
-      IA_VOZ: ${IA_VOZ:-si}                              # entiende las notas de voz con Whisper (no = se ignoran)
-      IA_VOZ_MODELO: ${IA_VOZ_MODELO:-small}             # tiny / base / small / medium: más grande entiende mejor pero tarda más y pesa más
-      API_URL: http://tablero:8080
-      API_TOKEN: ${API_TOKEN_ESCRITURA:-}
-      TG_CHATS: ${TG_CHATS:-}
+      TG_CHATS: ${TG_CHATS:-}                          # los mismos que el receptor
       TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}
-      TG_AMBIENTE: ${TG_AMBIENTE:-}
-      TZ: ${TZ:-America/Mexico_City}
+      # IA_MODO: real                                  «sombra» = lee y calcula sin tocar el tablero (prueba)
+      # TG_AMBIENTE: produccion                        el mismo que el receptor
+      # API_URL: http://tablero:8080                   la clave de escritura la toma sola del tablero (<datos>/secretos)
+      # IA_MODELO:                                     (vacío = el que Claude Code use por omisión)
+      # IA_ESPERA_SEG: "20"
+      # IA_INTERVALO_SEG: "5"
+      # IA_RECORDATORIOS: "si"
+      # IA_ACLARACIONES: "si"
+      # IA_GASTOS: "si"
+      # IA_BOTONES: "si"
+      # GASTO_RAPIDOS: 2 x agua;1 x agua;papel de baño
+      # IA_VOZ: "si"
+      # IA_VOZ_MODELO: small
+      # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_LECTOR_IA:-}
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos

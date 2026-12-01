@@ -42,25 +42,29 @@ import bd as BD
 import datos as D
 import errores_tablero
 import exportar
+import monitor
 import kpis
+import config as CF
+import secretos
 
-DB_DIR = os.environ.get("DB_DIR", "/datos")
-DB_FILE = os.environ.get("DB_FILE", "kpis.db")
+DB_DIR = CF.texto("DB_DIR", "/datos")
+DB_FILE = CF.texto("DB_FILE", "kpis.db")
 RUTA_DB = str(Path(DB_DIR) / DB_FILE)
 RUTA_ERRORES = str(Path(DB_DIR) / "telegram" / "mensajes.db")
-EXCEL_INICIAL = os.environ.get("EXCEL_INICIAL") or str(Path(DB_DIR) / "Data_Base.xlsx")
-PORT = int(os.environ.get("PORT", "8080"))
-SESION_HORAS = float(os.environ.get("SESSION_HORAS", "12"))
-COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "false").strip().lower() in ("1", "true", "si", "sí", "yes")
-SECRETO = (os.environ.get("SESSION_SECRET") or "").encode() or secrets.token_bytes(32)
-SECRETO_FIJO = bool(os.environ.get("SESSION_SECRET"))
-TOKEN_ESCRITURA = (os.environ.get("API_TOKEN_ESCRITURA") or "").strip()
-TOKEN_LECTURA = (os.environ.get("API_TOKEN_LECTURA") or "").strip()
-RESPALDO_HORAS = float(os.environ.get("RESPALDO_HORAS", "24"))
-RESPALDOS_CONSERVAR = int(os.environ.get("RESPALDOS_CONSERVAR", "14"))
+EXCEL_INICIAL = str(Path(DB_DIR) / CF.texto("EXCEL_INICIAL", "Data_Base.xlsx"))     # un nombre suelto es relativo a DB_DIR; una ruta absoluta se respeta
+PORT = CF.numero("PORT", 8080, tipo=int)
+SESION_SEG = CF.numero("SESSION_MINUTOS", 30.0) * 60        # sesión deslizante: dura esto desde la última actividad
+COOKIE_SECURE = CF.si("COOKIE_SECURE", True)                # solo por HTTPS; ver el aviso del arranque
+# Las tres claves: el compose manda; si no hay, `main()` las crea y guarda en DB_DIR/secretos (solo cuando el servicio es el tablero).
+SECRETO = CF.texto("SESSION_SECRET").encode() or secrets.token_bytes(32)
+SECRETO_FIJO = bool(CF.texto("SESSION_SECRET"))
+TOKEN_ESCRITURA = CF.texto("API_TOKEN_ESCRITURA")
+TOKEN_LECTURA = CF.texto("API_TOKEN_LECTURA")
+RESPALDO_HORAS = CF.numero("RESPALDO_HORAS", 24.0)
+RESPALDOS_CONSERVAR = CF.numero("RESPALDOS_CONSERVAR", 14, tipo=int)
 CARPETA_RESPALDOS = str(Path(DB_DIR) / "respaldos")
 WEB = Path(__file__).parent / "web"
-COOKIE = os.environ.get("COOKIE_NOMBRE", "sesion_gimnasio").strip() or "sesion_gimnasio"   # distinto en cada instalación que comparta servidor (las cookies no distinguen puertos)
+COOKIE = CF.texto("COOKIE_NOMBRE", "sesion_gimnasio")   # distinto en cada instalación que comparta servidor (las cookies no distinguen puertos)
 MAX_ADMIN = 20_000
 MAX_API = 1_000_000
 
@@ -80,7 +84,7 @@ def _firma(texto):
 
 
 def crear_token(nombre):
-    exp = int(time.time() + SESION_HORAS * 3600)
+    exp = int(time.time() + SESION_SEG)
     cuerpo = base64.urlsafe_b64encode(nombre.encode()).decode().rstrip("=") + "." + str(exp)
     return cuerpo + "." + _firma(cuerpo)
 
@@ -93,6 +97,14 @@ def leer_token(token):
         return base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
     except Exception:
         return None
+
+
+def expiracion(token):
+    """Cuándo vence (segundos desde 1970) un token ya válido; 0 si no se puede leer."""
+    try:
+        return int(token.split(".")[1])
+    except Exception:
+        return 0
 
 
 def _bloqueado(tabla, ip, ahora):
@@ -123,6 +135,8 @@ class Manejador(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for k, v in (cabeceras or {}).items():
             self.send_header(k, v)
+        if self._cookie_nueva and "Set-Cookie" not in (cabeceras or {}):
+            self.send_header("Set-Cookie", self._cookie_nueva)          # sesión deslizante: la actividad la renueva
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(datos)
@@ -171,10 +185,18 @@ class Manejador(BaseHTTPRequestHandler):
     def _con(self, solo_lectura=False):
         return BD.conectar(RUTA_DB, solo_lectura=solo_lectura)
 
+    _cookie_nueva = None
+
     def _sesion(self, con):
-        """Usuario activo de la sesión (dict) o None. Se vuelve a consultar en cada solicitud: si lo inactivan, pierde el acceso."""
+        """Usuario activo de la sesión (dict) o None. Se vuelve a consultar en cada solicitud: si lo inactivan, pierde el acceso.
+        Sesión deslizante: cada solicitud hecha por una persona renueva la cookie (cuando ya pasó una cuarta parte de su duración, para no
+        mandarla en cada respuesta). Las consultas automáticas de la pantalla traen la cabecera X-Sondeo y NO la renuevan: una pantalla
+        olvidada abierta no mantiene viva la sesión."""
         nombre = leer_token(self._cookie())
-        return D.usuario_activo(con, nombre) if nombre else None
+        u = D.usuario_activo(con, nombre) if nombre else None
+        if u and not self.headers.get("X-Sondeo") and expiracion(self._cookie()) - time.time() < SESION_SEG * 0.75:
+            self._cookie_nueva = self._set_cookie(crear_token(u["user"]), int(SESION_SEG))
+        return u
 
     # --- despacho ---
     def do_GET(self):
@@ -195,6 +217,7 @@ class Manejador(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def _despachar(self, metodo):
+        self._cookie_nueva = None
         try:
             partes = urlsplit(self.path)
             ruta, consulta = partes.path, {k: v[0] for k, v in parse_qs(partes.query).items()}
@@ -259,7 +282,7 @@ class Manejador(BaseHTTPRequestHandler):
             _fallos.pop(ip, None)
         log(f"login correcto: {u['user']} ({u['perfil']})")
         return self._json(200, {"usuario": u["user"], "perfil": u["perfil"]},
-                          self._set_cookie(crear_token(u["user"]), int(SESION_HORAS * 3600)))
+                          self._set_cookie(crear_token(u["user"]), int(SESION_SEG)))
 
     def _datos(self):
         con = self._con(True)
@@ -522,18 +545,60 @@ def preparar_base():
         con.close()
 
 
+def salud_base():
+    """Lo que revisa el aviso al monitor: la base responde."""
+    con = BD.conectar(RUTA_DB, solo_lectura=True)
+    try:
+        return con.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def preparar_secretos():
+    """SESSION_SECRET, API_TOKEN_ESCRITURA y API_TOKEN_LECTURA: las que el compose no define se crean la primera vez (32 bytes aleatorios) y se
+    guardan en DB_DIR/secretos, así sobreviven a los reinicios y el lector con Claude puede leer la de escritura. Solo si el servicio es el tablero."""
+    global SECRETO, SECRETO_FIJO, TOKEN_ESCRITURA, TOKEN_LECTURA
+    if CF.texto("SERVICIO", "tablero") != "tablero":
+        return
+    for var, actual in (("SESSION_SECRET", CF.texto("SESSION_SECRET")), ("API_TOKEN_ESCRITURA", TOKEN_ESCRITURA), ("API_TOKEN_LECTURA", TOKEN_LECTURA)):
+        try:
+            valor, origen = secretos.asegurar(DB_DIR, var, actual)
+        except OSError as e:
+            log(f"AVISO: no pude guardar {var} en {secretos.ruta(DB_DIR, var)} ({e}); " + ("las sesiones se cerrarán al reiniciar." if var == "SESSION_SECRET" else "esa clave de la API queda apagada."))
+            continue
+        archivo = secretos.ruta(DB_DIR, var)
+        if var == "SESSION_SECRET":
+            SECRETO, SECRETO_FIJO = valor.encode(), True
+        elif var == "API_TOKEN_ESCRITURA":
+            TOKEN_ESCRITURA = valor
+        else:
+            TOKEN_LECTURA = valor
+        if origen == "nueva" and var == "SESSION_SECRET":
+            log(f"{var} no estaba definida: se creó una y se guardó en {archivo} (no se muestra). Las sesiones sobreviven a los reinicios.")
+        elif origen == "nueva":
+            log(f"{var} no estaba definida: se creó esta clave y se guardó en {archivo}: {valor}")
+            log(f"  (esa línea es la única vez que se muestra; después se lee del archivo. Si la pegas en un chat, bórrala allí y crea otra (borra ese archivo y reinicia el tablero).)")
+        elif origen == "archivo":
+            log(f"{var}: usando la clave guardada en {archivo}")
+
+
 def main():
     log(f"Base: {RUTA_DB}")
-    if not SECRETO_FIJO:
-        log("AVISO: SESSION_SECRET no está definido; las sesiones se cerrarán al reiniciar el contenedor")
-    if not TOKEN_ESCRITURA:
-        log("AVISO: API_TOKEN_ESCRITURA no está definido; la API de carga está apagada")
+    if CF.texto("SESSION_HORAS"):
+        log("AVISO: SESSION_HORAS ya no se usa; la sesión dura SESSION_MINUTOS (por omisión 30) desde la última actividad.")
+    if COOKIE_SECURE:
+        log("Cookie de sesión Secure (COOKIE_SECURE=true, el valor por omisión): solo se puede iniciar sesión por HTTPS (o desde localhost). "
+            "Para entrar por http://IP:puerto define COOKIE_SECURE=false.")
     try:
         preparar_base()
     except (OSError, sqlite3.OperationalError) as e:
         log(f"ERROR: no pude abrir o crear la base en {RUTA_DB} ({e}). La carpeta debe existir y poder ESCRIBIRSE por el usuario del "
             f"contenedor (PUID:PGID del .env). Ejemplo: chown -R 1007:1007 /ruta/de/tu/carpeta")
         sys.exit(1)
+    preparar_secretos()
+    log(f"Sesión deslizante: {SESION_SEG / 60:g} min desde la última actividad.")
+    if not TOKEN_ESCRITURA:
+        log("AVISO: no hay API_TOKEN_ESCRITURA; la API de carga está apagada")
     if RESPALDO_HORAS > 0:
         try:
             hacer_respaldo()
@@ -541,6 +606,7 @@ def main():
         except Exception as e:
             log(f"AVISO: no se pudo respaldar al arrancar: {type(e).__name__}: {e}")
         threading.Thread(target=_hilo_respaldos, daemon=True).start()
+    monitor.iniciar(os.environ, salud_base, log)
     log(f"Escuchando en el puerto {PORT}")
     Servidor(("0.0.0.0", PORT), Manejador).serve_forever()
 

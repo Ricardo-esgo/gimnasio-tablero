@@ -302,9 +302,9 @@ class Servidor(unittest.TestCase):
         self.con.execute("DELETE FROM usuarios WHERE \"user\" NOT IN ('Ricardo','Dan')")
         self.con.execute("UPDATE usuarios SET activo=1, perfil=CASE \"user\" WHEN 'Ricardo' THEN 'admin' ELSE 'user' END")
 
-    def llamar(self, metodo, ruta, cuerpo=None, cookie=None, token=None, crudo=None, tipo="application/json"):
+    def llamar(self, metodo, ruta, cuerpo=None, cookie=None, token=None, crudo=None, tipo="application/json", extra=None):
         c = http.client.HTTPConnection("127.0.0.1", self.puerto, timeout=15)
-        cab = {}
+        cab = dict(extra or {})
         if cookie:
             cab["Cookie"] = cookie
         if token:
@@ -335,6 +335,32 @@ class Servidor(unittest.TestCase):
         self.assertEqual(self.llamar("GET", "/api/sesion", cookie=self.entrar("dan", "clave-dan"))[1]["perfil"], "user")
         self.assertEqual(self.llamar("GET", "/api/datos")[0], 401)
         self.assertEqual(self.llamar("POST", "/api/login", {"usuario": "Ricardo", "clave": "mala"})[0], 401)
+
+    def test_sesion_deslizante_renueva_con_la_actividad_pero_no_con_las_consultas_automaticas(self):
+        viejo = S.SESION_SEG
+        self.addCleanup(setattr, S, "SESION_SEG", viejo)
+        S.SESION_SEG = 100
+        ck = self.entrar().replace("=", "=", 1)
+        nombre = ck.split("=")[0]
+        self.assertEqual(self.llamar("GET", "/api/sesion", cookie=ck)[2], None)           # recién iniciada: no hace falta renovarla
+        S.SESION_SEG = 40
+        casi = f"{nombre}={S.crear_token('Ricardo')}"                                      # una sesión a la que le quedan 40 s de 100
+        S.SESION_SEG = 100
+        st, _, sc = self.llamar("GET", "/api/sesion", cookie=casi, extra={"X-Sondeo": "1"})
+        self.assertEqual((st, sc), (200, None))                                            # la consulta automática no la renueva
+        st, _, sc = self.llamar("GET", "/api/sesion", cookie=casi)
+        self.assertEqual(st, 200)
+        self.assertIn("Max-Age=100", sc)                                                   # la actividad de una persona sí
+        nuevo = sc.split(";")[0]
+        self.assertGreater(S.expiracion(nuevo.split("=", 1)[1]), S.expiracion(casi.split("=", 1)[1]))
+
+    def test_sesion_vencida_pide_entrar_otra_vez(self):
+        nombre = self.entrar().split("=")[0]
+        viejo = S.SESION_SEG
+        self.addCleanup(setattr, S, "SESION_SEG", viejo)
+        S.SESION_SEG = -5
+        vencida = f"{nombre}={S.crear_token('Ricardo')}"
+        self.assertEqual(self.llamar("GET", "/api/datos", cookie=vencida)[0], 401)
 
     def test_error_tablero_lista_y_reenvia_solo_admin(self):
         """La pantalla «error tablero» lee registro_errores (de la lectura con Claude) y pide el reenvío con una bandera."""
@@ -594,6 +620,61 @@ class Servidor(unittest.TestCase):
             l = list(ex.map(leer, range(60)))
         self.assertEqual(set(e), {200})
         self.assertEqual(set(l), {200})
+
+
+class SecretosDelTablero(unittest.TestCase):
+    """Las tres claves que el compose no define se crean solas y se guardan; las que sí define mandan."""
+    CLAVES = ("SECRETO", "SECRETO_FIJO", "TOKEN_ESCRITURA", "TOKEN_LECTURA", "DB_DIR")
+
+    def setUp(self):
+        self.antes = {k: getattr(S, k) for k in self.CLAVES}
+        self.addCleanup(lambda: [setattr(S, k, v) for k, v in self.antes.items()])
+        self.carpeta = tempfile.mkdtemp()
+        S.DB_DIR = self.carpeta
+        S.TOKEN_ESCRITURA = S.TOKEN_LECTURA = ""
+        self.antes_env = {k: os.environ.pop(k, None) for k in ("SESSION_SECRET", "SERVICIO")}
+        self.addCleanup(lambda: [os.environ.__setitem__(k, v) for k, v in self.antes_env.items() if v is not None])
+        self.log = []
+        self.original_log = S.log
+        S.log = self.log.append
+        self.addCleanup(setattr, S, "log", self.original_log)
+
+    def test_primera_vez_las_crea_guarda_y_muestra_las_de_la_api_pero_no_la_de_sesion(self):
+        S.preparar_secretos()
+        esc = S.TOKEN_ESCRITURA
+        self.assertGreaterEqual(len(esc), 40)
+        self.assertNotEqual(esc, S.TOKEN_LECTURA)
+        self.assertTrue(S.SECRETO_FIJO)
+        texto = "\n".join(self.log)
+        self.assertIn(esc, texto)
+        self.assertNotIn(S.SECRETO.decode(), texto)
+        carpeta = os.path.join(self.carpeta, "secretos")
+        self.assertEqual(sorted(os.listdir(carpeta)), ["api_token_escritura", "api_token_lectura", "session_secret"])
+        for f in os.listdir(carpeta):
+            self.assertEqual(os.stat(os.path.join(carpeta, f)).st_mode & 0o777, 0o600)
+
+    def test_segunda_vez_reutiliza_lo_guardado_sin_mostrarlo(self):
+        S.preparar_secretos()
+        esc, ses = S.TOKEN_ESCRITURA, S.SECRETO
+        S.TOKEN_ESCRITURA = S.TOKEN_LECTURA = ""
+        self.log.clear()
+        S.preparar_secretos()
+        self.assertEqual((S.TOKEN_ESCRITURA, S.SECRETO), (esc, ses))
+        self.assertNotIn(esc, "\n".join(self.log))
+
+    def test_lo_definido_en_el_compose_manda_y_no_se_guarda(self):
+        S.TOKEN_ESCRITURA = "del-compose"
+        os.environ["SESSION_SECRET"] = "mi-secreto"
+        S.preparar_secretos()
+        self.assertEqual(S.TOKEN_ESCRITURA, "del-compose")
+        self.assertFalse(os.path.exists(os.path.join(self.carpeta, "secretos", "api_token_escritura")))
+        self.assertFalse(os.path.exists(os.path.join(self.carpeta, "secretos", "session_secret")))
+
+    def test_si_el_servicio_no_es_el_tablero_no_se_crea_nada(self):
+        os.environ["SERVICIO"] = "telegram"
+        self.addCleanup(os.environ.pop, "SERVICIO", None)
+        S.preparar_secretos()
+        self.assertFalse(os.path.exists(os.path.join(self.carpeta, "secretos")))
 
 
 if __name__ == "__main__":

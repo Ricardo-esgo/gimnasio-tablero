@@ -30,12 +30,12 @@
   const vaciar = (el) => { while (el.firstChild) el.removeChild(el.firstChild); };
   const poner = (raiz, ...xs) => raiz.append(...xs.filter((x) => x !== null && x !== undefined && x !== false));
 
-  const api = async (metodo, ruta, cuerpo) => {
+  const api = async (metodo, ruta, cuerpo, sondeo) => {
     let r;
     try {
       r = await fetch(ruta, {
         method: metodo, credentials: 'same-origin', cache: 'no-store',
-        headers: cuerpo !== undefined ? { 'Content-Type': 'application/json' } : {},
+        headers: Object.assign(cuerpo !== undefined ? { 'Content-Type': 'application/json' } : {}, sondeo ? { 'X-Sondeo': '1' } : {}),
         body: cuerpo !== undefined ? JSON.stringify(cuerpo) : undefined,
       });
     } catch (e) {
@@ -184,7 +184,7 @@
 
   /* ---------- «Error tablero»: reportes de Telegram que no se pudieron registrar ---------- */
   const cargarErrores = async (silencioso) => {
-    const r = await api('GET', '/api/admin/errores_tablero');
+    const r = await api('GET', '/api/admin/errores_tablero', undefined, silencioso);   // la consulta automática (silenciosa) no renueva la sesión
     if (rev.tabla !== 'errores') return;
     if (!r.ok) { if (!silencioso) errs.aviso = r.datos.error || 'No se pudo cargar la lista.'; pintarRevision(); return; }
     errs.filas = r.datos.filas;

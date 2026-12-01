@@ -4,16 +4,19 @@
   Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (5 min) entre uno y otro, pero ya no se espera ese tiempo para leerlo:
   se atiende en cuanto pasan IA_ESPERA_SEG (20 s) sin mensajes nuevos. Si después llega algo más del mismo reporte se atiende solo lo nuevo.
 
-Modos (IA_MODO): «sombra» (por omisión) calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
-«real» lo manda a la API. Los errores se avisan en el chat de operaciones por la cola de salida del receptor (este programa no tiene el token del bot).
+Modos (IA_MODO): «sombra» calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
+«real» (por omisión) lo manda a la API. Los errores se avisan en el chat de operaciones por la cola de salida del receptor (este programa no tiene el token del bot).
 """
 import copy
 import datetime
 import json
 import os
+import sqlite3
 import sys
 import time
 
+import config as CF
+import secretos as SE
 from lector_tg import almacen as AL
 from lector_tg import grupos as GR
 
@@ -418,23 +421,45 @@ class Vivo:
         return hechos
 
 
+def salud(entorno=os.environ, maximo=900, ahora=None):
+    """True si la lectura dio señales de vida (el latido de cada vuelta) en los últimos `maximo` segundos (15 min: una lectura larga con
+    Claude puede tardar varios minutos). Es lo que revisa el healthcheck de Docker (`python -m lector_ia --salud`) y el aviso al monitor."""
+    ruta = os.path.join(CF.texto("DB_DIR", "/datos", entorno), "telegram", "mensajes.db")
+    try:
+        con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True, timeout=5)
+        try:
+            r = con.execute("SELECT valor FROM estado WHERE clave='lectura_viva'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+    return bool(r) and r[0] >= AL.iso((ahora or AL.ahora_utc()) - datetime.timedelta(seconds=maximo))
+
+
 def correr(entorno=os.environ, parar=lambda: False):
     from lector_tg import receptor
+    import monitor
     from .ejecutor import ClaudeCLI
-    carpeta = os.path.join(entorno.get("DB_DIR", "/datos"), "telegram")
+    db_dir = CF.texto("DB_DIR", "/datos", entorno)
+    carpeta = os.path.join(db_dir, "telegram")
     al = AL.Almacen(carpeta, entorno.get("TG_FOTOS_DIR") or None)
     reglas = receptor.reglas_desde_entorno(entorno)
     chats = receptor.leer_chats(entorno.get("TG_CHATS", ""))
-    modo = (entorno.get("IA_MODO") or "sombra").strip().lower()
+    modo = CF.texto("IA_MODO", "real", entorno).lower()
     if modo not in ("sombra", "real"):
         raise SystemExit("IA_MODO debe ser «sombra» o «real».")
-    api = ApiKpis(entorno.get("API_URL", "http://tablero:8080"), entorno.get("API_TOKEN", "")) if modo == "real" else None
-    if modo == "real" and not entorno.get("API_TOKEN"):
-        raise SystemExit("IA_MODO=real necesita API_TOKEN (la clave de escritura del tablero).")
+    api = None
+    if modo == "real":
+        # la clave de escritura: la del compose (API_TOKEN o API_TOKEN_ESCRITURA) o, si no hay, la que el tablero guardó en DB_DIR/secretos
+        token = CF.texto("API_TOKEN", "", entorno) or CF.texto("API_TOKEN_ESCRITURA", "", entorno) or SE.esperar(db_dir, "API_TOKEN_ESCRITURA", log=log)
+        if not token:
+            raise SystemExit("IA_MODO=real necesita la clave de escritura del tablero: defínela en API_TOKEN (o API_TOKEN_ESCRITURA), o arranca primero el tablero "
+                             f"para que la cree en {SE.ruta(db_dir, 'API_TOKEN_ESCRITURA')}.")
+        api = ApiKpis(CF.texto("API_URL", "http://tablero:8080", entorno), token)
     if os.environ.get("HOME"):
         os.makedirs(os.environ["HOME"], exist_ok=True)
-    cache = os.path.join(entorno.get("DB_DIR", "/datos"), "lector_ia", "lecturas")
-    ejecutor = ClaudeCLI(entorno.get("IA_EJECUTABLE", "claude"), entorno.get("IA_MODELO") or None)
+    cache = os.path.join(db_dir, "lector_ia", "lecturas")
+    ejecutor = ClaudeCLI(CF.texto("IA_EJECUTABLE", "claude", entorno), entorno.get("IA_MODELO") or None)
     recordar = (entorno.get("IA_RECORDATORIOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
     aclarar = (entorno.get("IA_ACLARACIONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
     gastos = (entorno.get("IA_GASTOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
@@ -444,13 +469,14 @@ def correr(entorno=os.environ, parar=lambda: False):
     motor_voz = None
     if (entorno.get("IA_VOZ") or "si").strip().lower() not in ("no", "0", "false", "apagado"):
         if VZ.Whisper.instalado():
-            motor_voz = VZ.Whisper(entorno.get("IA_VOZ_MODELO") or "small", os.path.join(entorno.get("DB_DIR", "/datos"), "lector_ia", "whisper"), entorno.get("IA_VOZ_IDIOMA") or "es")
+            motor_voz = VZ.Whisper(entorno.get("IA_VOZ_MODELO") or "small", os.path.join(db_dir, "lector_ia", "whisper"), entorno.get("IA_VOZ_IDIOMA") or "es")
             motor_voz.precalentar(log)
         else:
             log("AVISO: Whisper no está instalado en esta imagen; las notas de voz no se transcriben (se ignoran).")
     vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar, aclarar=aclarar, gastos=gastos,
                 espera_seg=espera, botones=botones, gasto_rapidos=rapidos, voz=motor_voz)
     intervalo = float(entorno.get("IA_INTERVALO_SEG") or 5)
+    monitor.iniciar(entorno, lambda: salud(entorno), log, parar=parar)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
         + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte se lee cuando pasan {espera:g} s sin mensajes nuevos (los mensajes se agrupan si llegan con menos de {reglas.ventana_seg / 60:g} min entre sí). Botones en las preguntas de gastos: {'sí' if botones else 'no'}. Notas de voz: {'sí (' + motor_voz.modelo + ')' if motor_voz else 'no'}.")
     while not parar():

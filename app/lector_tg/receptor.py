@@ -7,6 +7,9 @@ import sys
 import time
 import urllib.error
 
+import config as CF
+import monitor
+
 from . import almacen as AL
 from . import turnos as TU
 from . import grupos as GR
@@ -311,6 +314,7 @@ class Receptor:
         if not self.chats:
             log("AVISO: TG_CHATS está vacío; solo se registran los chats que escriban al bot para que puedas configurarlos.")
         espera, ultimo_mant = 1, 0
+        monitor.iniciar(os.environ, salud, log, parar=parar)
         while not parar():
             try:
                 self.ciclo()
@@ -335,32 +339,43 @@ class Receptor:
                 self.dormir(espera); espera = min(espera * 2, 60)
 
 
+AMBIENTES = ("produccion", "producción", "prod", "qa")
+
+
+def es_qa(entorno=os.environ):
+    """TG_AMBIENTE: «produccion» (por omisión) o «qa». Otro texto se toma como producción, con aviso (casi seguro es un error de escritura)."""
+    valor = CF.texto("TG_AMBIENTE", "produccion", entorno).lower()
+    if valor not in AMBIENTES:
+        log(f"AVISO: TG_AMBIENTE=«{valor}» no es «produccion» ni «qa»; se toma como producción.")
+    return valor == "qa"
+
+
 def desde_entorno(entorno=os.environ):
-    token = entorno.get("TG_TOKEN", "")
+    token = CF.texto("TG_TOKEN", "", entorno)
     if not token:
         raise SystemExit("Falta TG_TOKEN (el token del bot de este ambiente).")
-    carpeta = os.path.join(entorno.get("DB_DIR", "/datos"), "telegram")
-    api = TelegramAPI(token, entorno.get("TG_API_URL", "https://api.telegram.org"))
+    carpeta = os.path.join(CF.texto("DB_DIR", "/datos", entorno), "telegram")
+    api = TelegramAPI(token, CF.texto("TG_API_URL", "https://api.telegram.org", entorno))
     almacen = AL.Almacen(carpeta, entorno.get("TG_FOTOS_DIR") or None)
-    qa = (entorno.get("TG_AMBIENTE") or "").strip().lower() == "qa"
+    qa = es_qa(entorno)
     pol = Politica(escala=24.0 if qa else 1.0, fotos_dias=float(entorno.get("TG_CONSERVAR_DIAS") or 1), mensajes_dias=float(entorno.get("TG_CONSERVAR_MENSAJES_DIAS") or 30),
                    tope_fotos_mb=int(entorno.get("TG_FOTOS_MAX_MB") or 1024),
                    alerta_horas=float(entorno["TG_ALERTA_HORAS"]) if entorno.get("TG_ALERTA_HORAS") else None,
                    alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones")
-    zona = TU.zona(entorno.get("TZ", "America/Mexico_City"))
+    zona = TU.zona(CF.texto("TZ", "America/Mexico_City", entorno))
     return Receptor(api, almacen, leer_chats(entorno.get("TG_CHATS", "")), zona, politica=pol, reglas=reglas_desde_entorno(entorno),
                     simular_lectura=qa and (entorno.get("TG_QA_SIMULAR_LECTURA") or "").strip().lower() in ("1", "si", "sí", "true"))
 
 
 def reglas_desde_entorno(entorno=os.environ):
-    qa = (entorno.get("TG_AMBIENTE") or "").strip().lower() == "qa"
+    qa = CF.texto("TG_AMBIENTE", "produccion", entorno).lower() == "qa"
     ventana = float(entorno.get("TG_VENTANA_MIN") or GR.VENTANA_SEG / 60) * 60
-    return GR.Reglas(TU.zona(entorno.get("TZ", "America/Mexico_City")), qa=qa, personal=GR.leer_personal(entorno.get("TG_TURNOS_PERSONAL", "")),
+    return GR.Reglas(TU.zona(CF.texto("TZ", "America/Mexico_City", entorno)), qa=qa, personal=GR.leer_personal(entorno.get("TG_TURNOS_PERSONAL", "")),
                      ventana_seg=ventana)
 
 
 def salud(entorno=os.environ, maximo=180):
-    ruta = os.path.join(entorno.get("DB_DIR", "/datos"), "telegram", "vivo")
+    ruta = os.path.join(CF.texto("DB_DIR", "/datos", entorno), "telegram", "vivo")
     try:
         return time.time() - os.path.getmtime(ruta) < maximo
     except OSError:
