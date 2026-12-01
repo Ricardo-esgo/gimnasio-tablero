@@ -483,7 +483,7 @@ class VivoPruebas(unittest.TestCase):
         return self.al.con.execute("SELECT COUNT(*) FROM mensajes WHERE procesado=0").fetchone()[0]
 
     def test_no_lee_mientras_pueden_llegar_mas_mensajes(self):
-        self.ahora = self.t0 + datetime.timedelta(minutes=2)
+        self.ahora = self.t0 + datetime.timedelta(seconds=30)
         ej = LecturaFalsa(lectura_r03("2026-11-03"))
         self.assertEqual(self.vivo(ej).ciclo(), 0)
         self.assertEqual(ej.llamadas, 0)

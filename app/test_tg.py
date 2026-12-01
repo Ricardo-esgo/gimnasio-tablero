@@ -448,18 +448,20 @@ class Reportes(unittest.TestCase):
         self.assertEqual(self.ids(gs), [[1, 2, 3], [4], [5]])
         self.assertEqual([g["dueno"] for g in gs], ["J", None, "R"])
 
-    def test_por_omision_la_ventana_es_de_cinco_minutos_como_el_caso_de_rodolfo(self):
-        self.assertEqual(GR.VENTANA_SEG, 300)
-        # 12/11: 3 fotos a las 21:57 y 1 foto a las 22:01 (4 minutos después) son un solo reporte
-        gs = GR.agrupar([_m(1, "", 57, hora=3), _m(2, "", 57, 1, hora=3), _m(3, "", 57, 2, hora=3), _m(4, "", 1, 0, hora=4)])
-        self.assertEqual(self.ids(gs), [[1, 2, 3, 4]])
-        gs = GR.agrupar([_m(1, "", 0), _m(2, "", 5, 0), _m(3, "", 10, 1)])
-        self.assertEqual(self.ids(gs), [[1, 2], [3]], "exactamente 5 minutos todavía cuenta; 5:01 ya no")
+    def test_por_omision_la_ventana_es_de_un_minuto(self):
+        self.assertEqual(GR.VENTANA_SEG, 60)
+        gs = GR.agrupar([_m(1, "", 0), _m(2, "", 1, 0), _m(3, "", 2, 1)])
+        self.assertEqual(self.ids(gs), [[1, 2], [3]], "exactamente 1 minuto todavía cuenta; 1:01 ya no")
+        # el caso del 12/11 (una tanda 4 minutos después) hoy se parte en dos reportes; con TG_VENTANA_MIN=5 vuelve a ser uno
+        m = [_m(1, "", 57, hora=3), _m(2, "", 57, 1, hora=3), _m(3, "", 57, 2, hora=3), _m(4, "", 1, 0, hora=4)]
+        self.assertEqual(self.ids(GR.agrupar(m)), [[1, 2, 3], [4]])
+        self.assertEqual(self.ids(GR.agrupar(m, 300)), [[1, 2, 3, 4]])
 
     def test_la_ventana_se_cambia_con_tg_ventana_min(self):
         e = {"TZ": "America/Mexico_City"}
-        self.assertEqual(RE.reglas_desde_entorno(e).ventana_seg, 300)
+        self.assertEqual(RE.reglas_desde_entorno(e).ventana_seg, 60)
         self.assertEqual(RE.reglas_desde_entorno({**e, "TG_VENTANA_MIN": "2"}).ventana_seg, 120)
+        self.assertEqual(RE.reglas_desde_entorno({**e, "TG_VENTANA_MIN": ""}).ventana_seg, 60)
 
     def test_exactamente_dos_minutos_todavia_es_el_mismo_reporte(self):
         gs = GR.agrupar([_m(1, "J", 0), _m(2, "", 2, 0), _m(3, "", 4, 1)], ventana_seg=120)

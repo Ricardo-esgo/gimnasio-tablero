@@ -1,7 +1,7 @@
 """Reportes de cierre: agrupa los mensajes de un chat de cierres, decide de quién es cada reporte y su turno.
 
-Un REPORTE es una racha de mensajes (fotos, textos, respuestas) donde ninguno llega a más de 5 minutos del anterior (TG_VENTANA_MIN). Una edición pertenece
-al reporte de su mensaje original y no alarga el plazo. Un reporte nuevo empieza cuando pasan más de 5 minutos, o cuando aparece una marca
+Un REPORTE es una racha de mensajes (fotos, textos, respuestas) donde ninguno llega a más de 1 minuto del anterior (TG_VENTANA_MIN). Una edición pertenece
+al reporte de su mensaje original y no alarga el plazo. Un reporte nuevo empieza cuando pasan más de 1 minuto, o cuando aparece una marca
 de otra persona. La marca es un mensaje (o pie de foto) que empieza con «J » o «R ».
 
 Turno (solo M o V), por niveles; el primero que se pueda definir manda:
@@ -19,7 +19,7 @@ import unicodedata
 
 from . import turnos as TU
 
-VENTANA_SEG = 300          # 5 minutos (el 12/11 un reporte de Rodolfo llegó en dos tandas con 4 minutos de diferencia)
+VENTANA_SEG = 60           # 1 minuto (antes 5; con los lotes de varios cierres cada reporte se atiende en segundos). Para otro valor: TG_VENTANA_MIN
 _MARCA = re.compile(r"\s*([JR])(?:\s|$)", re.I)
 
 

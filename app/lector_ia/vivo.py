@@ -1,7 +1,7 @@
 """Ciclo en vivo de la lectura: toma los reportes que llegaron por Telegram, los lee con Claude, hace las cuentas y los registra en el tablero.
 
   reporte listo (unos segundos sin mensajes nuevos y fotos descargadas) -> lectura -> cierre(s) -> API  (o archivo `sombra.jsonl`)
-  Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (5 min) entre uno y otro, pero ya no se espera ese tiempo para leerlo:
+  Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (1 min) entre uno y otro, pero ya no se espera ese tiempo para leerlo:
   se atiende en cuanto pasan IA_ESPERA_SEG (20 s) sin mensajes nuevos. Si después llega algo más del mismo reporte se atiende solo lo nuevo.
 
 Modos (IA_MODO): «sombra» calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
