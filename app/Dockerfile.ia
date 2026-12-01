@@ -17,7 +17,12 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 WORKDIR /app
 # openpyxl para los Excel y faster-whisper para entender las notas de voz (trae su propio ffmpeg dentro de PyAV; el modelo se baja la primera vez que arranca el lector y se guarda en /datos/lector_ia/whisper)
-RUN pip install --no-cache-dir openpyxl==3.1.5 faster-whisper==1.1.1
+# Versiones fijadas para que faster-whisper 1.1.1 funcione:
+#  - requests y huggingface_hub<1.0: faster-whisper importa `requests` y las versiones nuevas de huggingface_hub ya no lo traen.
+#  - av>=14,<15: faster-whisper llama a av.open(..., metadata_errors=...), que las versiones nuevas de PyAV (19) ya no aceptan.
+# La última línea hace fallar la compilación si Whisper no se puede importar (en vez de publicar una imagen sin voz).
+RUN pip install --no-cache-dir openpyxl==3.1.5 faster-whisper==1.1.1 requests "huggingface_hub<1.0" "av>=14,<15" \
+ && python -c "import faster_whisper, av; print('faster-whisper ok, av', av.__version__)"
 
 COPY . /app
 
