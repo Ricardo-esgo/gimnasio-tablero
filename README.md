@@ -22,13 +22,13 @@ Todos los registros cuentan para los indicadores, estén revisados o no. Lo revi
 
 ## Quién ve qué
 
-El menú es: **Meta del mes** (es la pantalla con la que entra cualquiera), **Indicadores**, **Datos** y **Revisión**.
+El menú es: **Meta del mes** (es la pantalla con la que entra cualquiera), **Indicadores**, **Datos**, **Revisión** y, solo para el administrador y al final, un **engrane** (sin nombre) con *Salud del sistema* y *Acerca de*.
 
 | Perfil | Ve |
 |---|---|
 | `invitado` | Solo **Meta del mes**. El servidor no le entrega más: de los gastos recibe únicamente, por mes, si está completo y cuántos cierres faltan por revisar (sin categorías ni montos). |
 | `user` | **Meta del mes** e **Indicadores** (solo lectura). |
-| `admin` | Todo: además **Datos** (combo *Metas / Usuarios / Nómina / Gastos recurrentes*) y **Revisión**, con el botón *Descargar respaldo en Excel* (a la izquierda de «Instrucciones»). |
+| `admin` | Todo: además **Datos** (combo *Metas / Usuarios / Nómina / Gastos recurrentes*), **Revisión**, con el botón *Descargar respaldo en Excel* (a la izquierda de «Instrucciones»), y el **engrane** (Salud del sistema / Acerca de). |
 
 **Ambiente.** Producción usa el tema oscuro. QA (`AMBIENTE=qa`) usa el tema claro, titula la pestaña «QA - Tablero Financiero» y muestra «Versión : <sha del commit>» (la fija la imagen: `VERSION_IMAGEN`; si no se conoce, solo «QA :»).
 
@@ -85,6 +85,16 @@ Dentro del servicio `tablero`, al arrancar y todos los días a `PAGOS_HORA` (6:0
 - el **bono** «Meta del mes»: el primer sábado del mes, si los ingresos del mes anterior superaron la meta de ese mes (la propia o, si no la tiene, la estándar); espera mientras el mes anterior tenga cierres sin revisar;
 - los **gastos recurrentes** que tocan ese día (a partir del día siguiente a su alta).
 Es idempotente (cada pago tiene una llave única: no se duplica, y uno que borraste en Revisión no se vuelve a crear), no genera retroactivos (máximo los últimos 7 días desde la última corrida) y reintenta un pago fallido hasta 7 días; al tercer intento fallido avisa en el chat de operaciones. La nómina y el bono se registran en efectivo salvo que pongas `PAGOS_FORMA_NOMINA=electronico`. Corre igual en QA y en producción; `PAGOS_AUTOMATICOS=false` lo apaga (no hace falta definirla: por omisión está encendido).
+
+## Engrane «Sistema» (solo administrador)
+Último ícono del menú (un engrane, sin nombre). El servidor solo entrega su contenido a un administrador con sesión; para los demás perfiles ni aparece. Es de **solo lectura**: no cambia nada ni envía mensajes.
+
+**Salud del sistema** (es la que se abre por omisión; se actualiza sola cada 20 s sin renovar la sesión):
+- *Estado general* y *Servicios*: tablero, receptor de Telegram y lectura con Claude, con su último latido. Verde/amarillo/rojo según umbrales fijos (receptor 3 y 10 min; lectura 15 y 30 min).
+- Tarjetas: registros por revisar (rojos y amarillos), Telegram y lectura (mensajes pendientes, cola de avisos), pagos automáticos, respaldos, disco y datos, base de datos y configuración activa (nunca muestra claves).
+- *Registros (logs)*: los tres servicios escriben en `/datos/logs/<servicio>-AAAA-MM-DD.log`; se filtra por servicio, nivel, cantidad y texto. Las claves y tokens se tapan antes de escribirse. Se conservan 14 días (`LOG_DIAS`), con tope por día (`LOG_MAX_MB`); `LOGS_ARCHIVO=false` los apaga.
+
+**Acerca de**: horas en línea, fecha de publicación de la imagen (`FECHA_IMAGEN`, la pone GitHub al compilar), sha de la versión, fecha y hora del paquete (`PAQUETE_FECHA` en `app/acerca.py`, que se actualiza en cada paquete), un párrafo y un diagrama de la arquitectura con los terceros (Telegram y Claude), la leyenda «Ricardo españa powered by Claude pro» y el botón **Manual de usuario**. El botón abre siempre `/datos/manual.pdf` (no se configura la ubicación ni el nombre); si el archivo no existe aparece desactivado.
 
 ## La API de carga (`/api/v1`)
 
@@ -250,7 +260,7 @@ La lista completa, con el valor por omisión de cada variable, cuáles se pueden
 
 ## Mantenimiento
 
-- Mensajes: `docker compose logs -f tablero`. Salud: `http://IP:8080/salud`. Actualizar: `docker compose pull && docker compose up -d`.
+- Mensajes: `docker compose logs -f tablero` (o, como administrador, el engrane > Salud del sistema > Registros). Salud: `http://IP:8080/salud`. Actualizar: `docker compose pull && docker compose up -d`.
 - La base usa el modo WAL: junto a `kpis.db` verás `kpis.db-wal` y `kpis.db-shm`. Son normales; no los borres con el contenedor encendido.
 - Pruebas: `cd app && python -m unittest test_v2 -v` (reglas, API, usuarios, exportación, concurrencia, equivalencia con el lector del Excel) y, con el servidor encendido, `node test_e2e.js` (navegador real).
 
@@ -279,10 +289,14 @@ app/
   exportar.py     respaldo en Excel genérico (una hoja por tabla)
   lector_excel.py solo lo usa importar.py
   generar_hash.py ayuda para crear un SHA-256 de contraseña (ya no hace falta para uso normal)
-  web/            el tablero (HTML, CSS, JS y d3) y admin.js (Revisión, Usuarios, Metas)
+  web/            el tablero (HTML, CSS, JS y d3), admin.js (Revisión, Usuarios, Metas) y sistema.js (engrane)
+  logs.py         registros en /datos/logs (con claves tapadas) y marcas de arranque
+  salud_sistema.py lecturas de salud para el engrane (solo lectura)
+  acerca.py       datos de «Acerca de»; aquí se estampa PAQUETE_FECHA en cada paquete
+  acerca_arquitectura.svg  diagrama de arquitectura
   lector_tg/      receptor de Telegram, reportes, turnos, fechas e importador de WhatsApp
   lector_ia/      lectura con Claude: contrato, ejecutor, conciliación y simulación
-  test_v2.py      pruebas del tablero (test_tg.py: Telegram; test_ia.py: lectura)
+  test_v2.py      pruebas del tablero (test_tg.py: Telegram; test_ia.py: lectura; test_sistema.py: engrane)
 ```
 
 ## Cambiar el ícono de la pestaña

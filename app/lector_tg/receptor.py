@@ -9,6 +9,7 @@ import time
 import urllib.error
 
 import config as CF
+import logs as LG
 import monitor
 
 from . import almacen as AL
@@ -20,7 +21,9 @@ ADJUNTOS = ("photo", "document", "video", "video_note", "voice", "audio", "anima
 
 
 def log(texto):
-    print(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {texto}", flush=True)
+    linea = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {texto}"
+    print(linea, flush=True)
+    LG.anotar("telegram", linea)          # también al archivo <datos>/logs (lo lee la pantalla Salud del sistema)
 
 
 def leer_chats(texto):
@@ -348,6 +351,7 @@ class Receptor:
                 return {}
 
     def correr(self, parar=lambda: False):
+        LG.marcar_inicio("telegram")
         yo = self.conectar(parar)
         permitidos = ", ".join(f"{c['alias']} ({i})" for i, c in self.chats.items()) or "ninguno"
         log(f"Conectado como @{yo.get('username')}. Chats permitidos: {permitidos}")

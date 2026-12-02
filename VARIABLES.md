@@ -59,11 +59,17 @@ Las lee `docker compose` para armar los servicios.
 | `TZ` | `America/Mexico_City` | Sí | Zona horaria del contenedor (fechas de respaldos, «hoy», advertencias de fechas). |
 | `AMBIENTE` | `produccion` | Sí | `qa` = tema claro, pestaña «QA - Tablero Financiero» y etiqueta de versión. Cualquier otro valor es producción (tema oscuro). |
 | `VERSION_IMAGEN` | la fija la imagen (sha corto del commit) | Sí | Versión que QA muestra como «Versión : …». Sin ella, QA muestra solo «QA :». No se define a mano. |
+| `FECHA_IMAGEN` | la fija la imagen (fecha UTC de la publicación) | Sí | Fecha de publicación de la imagen que muestra «Acerca de» (engrane). La pone el workflow de GitHub; no se define a mano. |
+| `LOGS_ARCHIVO` | `true` | Sí | El log, además de `docker logs`, se guarda en `DB_DIR/logs/` (un archivo por día y servicio) para la pantalla «Salud del sistema». `false` lo apaga, y con él las marcas de inicio de «horas en línea». Aplica a los tres servicios. |
+| `LOG_DIAS` | `14` | Sí | Cuántos días se conservan los archivos de log; los más viejos se borran solos. Aplica a los tres servicios. |
+| `LOG_MAX_MB` | `8` | Sí | Tope de cada archivo diario de log; al llegar se anota un aviso y ese día ya no se escribe más (sigue en `docker logs`). |
 | `PAGOS_AUTOMATICOS` | `true` | Sí | Nómina, bonos y gastos recurrentes se registran solos cada día. **No se define** (ni en QA): existe solo para apagar el proceso con `false` en un caso extraordinario. |
 | `PAGOS_HORA` | `6` | Sí | Hora local (puede llevar decimales, `6.5` = 6:30) a la que corre el proceso diario de pagos. También corre una vez al arrancar. |
 | `PAGOS_FORMA_NOMINA` | `efectivo` | Sí | Cómo se registran la nómina y el bono: `efectivo` o `electronico`. |
 | `MONITOR_PUSH_URL` | vacía (sin avisos) | Sí | Dirección *push* del monitor (Uptime Kuma). |
 | `MONITOR_PUSH_SEG` | `60` (mínimo 10) | Sí | Cada cuántos segundos se avisa que sigue sano. |
+
+**Archivos que el sistema espera en `DB_DIR` (no son variables):** `manual.pdf`, siempre con ese nombre y en la carpeta de datos (la del volumen `/datos`), lo abre el botón «Manual de usuario» de Acerca de; si no está, el botón aparece deshabilitado. No se configura su ubicación.
 
 **Claves creadas solas.** Solo las crea el servicio `tablero` (nunca los lectores). Una clave definida en el compose manda sobre el archivo. Para cambiar una creada sola: borra su archivo en `DB_DIR/secretos/` y reinicia. Si una se pega en un chat o se copia a otro lado, cámbiala así.
 

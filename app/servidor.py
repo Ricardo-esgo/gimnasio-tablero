@@ -20,11 +20,14 @@ Solo usa la biblioteca estándar de Python y openpyxl. Variables de entorno:
   PAGOS_AUTOMATICOS    "true" (por omisión) o "false": nómina, bonos y gastos recurrentes generados solos cada día ("false" lo apaga; no hace falta definirla)
   PAGOS_HORA           hora local a la que corre el proceso diario de pagos (por omisión 6 = 6:00)
   PAGOS_FORMA_NOMINA   cómo se registra la nómina y el bono: "efectivo" (por omisión) o "electronico"
+  FECHA_IMAGEN         cuándo se publicó la imagen (la fija el Dockerfile; Acerca de la muestra)
+  LOGS_ARCHIVO, LOG_DIAS, LOG_MAX_MB   el log también se guarda en <datos>/logs (ver logs.py)
 
 Quién puede qué:
   - Perfil invitado: solo «Meta del mes» (el servidor le entrega únicamente los datos que ese tablero necesita).
   - Perfil user: «Meta del mes» e «Indicadores».
-  - Solo perfil admin usa /api/admin/* (Revisión, Datos: metas, usuarios, nómina y gastos recurrentes, Excel de respaldo).
+  - Solo perfil admin usa /api/admin/* (Revisión, Datos: metas, usuarios, nómina y gastos recurrentes, Excel de respaldo,
+    y el engrane: Salud del sistema, logs, Acerca de y el manual.pdf que está en la carpeta de datos).
   - La API /api/v1/* solo AGREGA registros nuevos (y consulta). No modifica ni borra: eso se hace en la pantalla.
 """
 import base64
@@ -46,12 +49,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import bd as BD
 import datos as D
+import acerca
 import errores_tablero
 import exportar
+import logs as LG
 import monitor
 import kpis
 import pagos
 import config as CF
+import salud_sistema
 import secretos
 
 DB_DIR = CF.texto("DB_DIR", "/datos")
@@ -78,6 +84,7 @@ PAGOS_HORA = CF.numero("PAGOS_HORA", 6.0)
 PAGOS_FORMA_NOMINA = "electronico" if CF.texto("PAGOS_FORMA_NOMINA", "efectivo").lower().startswith("electr") else "efectivo"
 WEB = Path(__file__).parent / "web"
 COOKIE = CF.texto("COOKIE_NOMBRE", "sesion_gimnasio")   # distinto en cada instalación que comparta servidor (las cookies no distinguen puertos)
+INICIO = time.time()          # cuándo arrancó este proceso (respaldo de la marca de logs/tablero.inicio)
 MAX_ADMIN = 20_000
 MAX_API = 1_000_000
 
@@ -86,8 +93,12 @@ _fallos_api = {}  # claves de API incorrectas por dirección
 _candado = threading.Lock()
 
 
-def log(msg):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+def log(msg, archivo=True):
+    """Al log de Docker y, salvo `archivo=False`, también al archivo de <datos>/logs (lo que lee la pantalla Salud del sistema)."""
+    linea = time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
+    print(linea, flush=True)
+    if archivo:
+        LG.anotar("tablero", linea)
 
 
 # ---------- Sesión firmada ----------
@@ -348,6 +359,15 @@ class Manejador(BaseHTTPRequestHandler):
                     nombre = "kpis-" + time.strftime("%Y%m%d-%H%M") + ".xlsx"
                     return self._enviar(200, datos, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                         {"Content-Disposition": f'attachment; filename="{nombre}"'})
+                if sub == "salud-sistema" and metodo == "GET":
+                    return self._json(200, salud_sistema.reunir(con, RUTA_DB, DB_DIR, CARPETA_RESPALDOS, self._config_sistema(), INICIO))
+                if sub == "logs" and metodo == "GET":
+                    return self._logs(q)
+                if sub == "acerca" and metodo == "GET":
+                    return self._json(200, acerca.datos(DB_DIR, VERSION_IMAGEN, CF.texto("FECHA_IMAGEN"), "qa" if ES_QA else "produccion",
+                                                        con.execute("PRAGMA user_version").fetchone()[0], INICIO))
+                if sub == "manual.pdf" and metodo == "GET":
+                    return self._manual()
                 if sub == "errores_tablero" and metodo == "GET":
                     return self._json(200, {"filas": errores_tablero.listar(RUTA_ERRORES), "hora": time.strftime("%H:%M:%S")})
                 if sub == "errores_tablero/reenviar" and metodo == "POST":
@@ -420,6 +440,40 @@ class Manejador(BaseHTTPRequestHandler):
             return self._json(404, {"error": "no existe"})
         finally:
             con.close()
+
+    @staticmethod
+    def _config_sistema():
+        """Lo que la pantalla Salud del sistema muestra de la configuración. Nunca valores secretos: solo si están o no definidos."""
+        return {"ambiente": "qa" if ES_QA else "produccion", "version": VERSION_IMAGEN, "pagos_activos": PAGOS_AUTOMATICOS, "pagos_hora": PAGOS_HORA,
+                "respaldo_horas": RESPALDO_HORAS, "respaldos_conservar": RESPALDOS_CONSERVAR, "sesion_min": round(SESION_SEG / 60, 1),
+                "cookie_segura": COOKIE_SECURE, "api_escritura": bool(TOKEN_ESCRITURA), "api_lectura": bool(TOKEN_LECTURA),
+                "monitor_push": bool(CF.texto("MONITOR_PUSH_URL")), "log_archivo": CF.si("LOGS_ARCHIVO", True), "log_dias": CF.numero("LOG_DIAS", 14.0)}
+
+    def _logs(self, q):
+        """Últimas líneas del log (archivos de <datos>/logs). Parámetros: servicio (todos|tablero|telegram|ia), nivel (todo|aviso|error), n, buscar."""
+        servicio = q.get("servicio", "todos")
+        if servicio != "todos" and servicio not in LG.SERVICIOS:
+            return self._json(422, {"error": "servicio: todos, tablero, telegram o ia"})
+        nivel = q.get("nivel", "todo")
+        if nivel not in ("todo", "aviso", "error"):
+            return self._json(422, {"error": "nivel: todo, aviso o error"})
+        try:
+            n = int(q.get("n", 200))
+        except ValueError:
+            return self._json(422, {"error": "n debe ser un número"})
+        res = LG.leer(LG.SERVICIOS if servicio == "todos" else (servicio,), nivel, q.get("buscar", "")[:60], n)
+        res.update(activo=CF.si("LOGS_ARCHIVO", True), dias=CF.numero("LOG_DIAS", 14.0), tamano=LG.espacio())
+        return self._json(200, res)
+
+    def _manual(self):
+        """El manual de usuario: siempre <datos>/manual.pdf (el nombre y la carpeta no se configuran)."""
+        ruta = Path(DB_DIR) / acerca.MANUAL
+        if not ruta.is_file():
+            return self._json(404, {"error": f"no hay {acerca.MANUAL} en la carpeta de datos"})
+        datos = ruta.read_bytes()
+        if not datos.startswith(b"%PDF-"):
+            return self._json(415, {"error": f"{acerca.MANUAL} no es un PDF válido"})
+        return self._enviar(200, datos, "application/pdf", {"Content-Disposition": f'inline; filename="{acerca.MANUAL}"', "X-Content-Type-Options": "nosniff"})
 
     def _admin_registro(self, con, u, metodo, tabla, id_):
         if metodo == "POST" and id_ is None:
@@ -627,13 +681,14 @@ def preparar_secretos():
         if origen == "nueva" and var == "SESSION_SECRET":
             log(f"{var} no estaba definida: se creó una y se guardó en {archivo} (no se muestra). Las sesiones sobreviven a los reinicios.")
         elif origen == "nueva":
-            log(f"{var} no estaba definida: se creó esta clave y se guardó en {archivo}: {valor}")
+            log(f"{var} no estaba definida: se creó esta clave y se guardó en {archivo}: {valor}", archivo=False)   # la clave NUNCA va al archivo de log
             log(f"  (esa línea es la única vez que se muestra; después se lee del archivo. Si la pegas en un chat, bórrala allí y crea otra (borra ese archivo y reinicia el tablero).)")
         elif origen == "archivo":
             log(f"{var}: usando la clave guardada en {archivo}")
 
 
 def main():
+    LG.marcar_inicio("tablero")
     log(f"Base: {RUTA_DB}")
     if CF.texto("SESSION_HORAS"):
         log("AVISO: SESSION_HORAS ya no se usa; la sesión dura SESSION_MINUTOS (por omisión 30) desde la última actividad.")

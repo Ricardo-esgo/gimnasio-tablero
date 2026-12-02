@@ -957,8 +957,8 @@ dash.draw('chartTurnos', (el) => {
 /* ---------- Pestañas ---------- */
 
 /* Qué ve cada perfil: admin todo; user, Indicadores y la meta del mes; invitado, solo la meta del mes. El servidor lo vuelve a comprobar en cada petición. */
-const TABS = ['mesmeta', 'resumen', 'datos', 'revision']; /* el primero es la pantalla de entrada */
-const PERMISOS = { admin: ['resumen', 'mesmeta', 'datos', 'revision'], user: ['resumen', 'mesmeta'], invitado: ['mesmeta'] };
+const TABS = ['mesmeta', 'resumen', 'datos', 'revision', 'sistema']; /* el primero es la pantalla de entrada; «sistema» es el engrane (solo admin) */
+const PERMISOS = { admin: ['resumen', 'mesmeta', 'datos', 'revision', 'sistema'], user: ['resumen', 'mesmeta'], invitado: ['mesmeta'] };
 let perfilActual = null;
 const tabPermitida = (n) => TABS.includes(n) && !!perfilActual && (PERMISOS[perfilActual] || []).includes(n);
 const aplicarBotones = () => { TABS.forEach((n) => { $('btn-' + n).hidden = !tabPermitida(n); }); };
@@ -971,6 +971,7 @@ const mostrarTab = (pedida) => {
     $('btn-' + n).setAttribute('aria-selected', n === nombre ? 'true' : 'false');
   });
   if (window.Admin && (nombre === 'revision' || nombre === 'datos')) window.Admin.activar(nombre);
+  if (window.Sistema) { if (nombre === 'sistema') window.Sistema.activar(); else window.Sistema.pausar(); }
 };
 /* Reafirma los permisos del perfil: botones ocultos y paneles apagados para lo que no le corresponde. Se llama al entrar y en cada actualización de datos. */
 const reforzarPermisos = () => {
@@ -1662,6 +1663,7 @@ const entrar = (nombre, perfilUsuario, ambiente) => {
   if (ambiente) aplicarAmbiente(ambiente);
   aplicarBotones();
   if (window.Admin) window.Admin.iniciar(perfilActual, nombre);
+  if (window.Sistema) window.Sistema.iniciar(perfilActual);
   mostrarTab(tabInicial());
   mensajeLogin(null);
   $('login').hidden = true;
@@ -1674,6 +1676,7 @@ const mostrarLogin = () => {
   sesion = null;
   perfilActual = null;
   if (window.Admin) window.Admin.detener();
+  if (window.Sistema) window.Sistema.detener();
   dash.detener();
   aplicarBotones();
   $('selDatos').value = 'metas';

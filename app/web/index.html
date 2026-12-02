@@ -45,6 +45,7 @@
       <button type="button" role="tab" class="fg-tabbtn" id="btn-resumen" aria-selected="false" aria-controls="tab-resumen" hidden>Indicadores</button>
       <button type="button" role="tab" class="fg-tabbtn" id="btn-datos" aria-selected="false" aria-controls="tab-datos" hidden>Datos</button>
       <button type="button" role="tab" class="fg-tabbtn" id="btn-revision" aria-selected="false" aria-controls="tab-revision" hidden>Revisión</button>
+      <button type="button" role="tab" class="fg-tabbtn fg-tabbtn--icono" id="btn-sistema" aria-selected="false" aria-controls="tab-sistema" aria-label="Configuración del sistema" title="Configuración del sistema" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path fill="currentColor" fill-rule="evenodd" d="M9.19 4.83 L9.81 2.04 L14.19 2.04 L14.81 4.83 L15.09 4.95 L17.50 3.41 L20.59 6.50 L19.05 8.91 L19.17 9.19 L21.96 9.81 L21.96 14.19 L19.17 14.81 L19.05 15.09 L20.59 17.50 L17.50 20.59 L15.09 19.05 L14.81 19.17 L14.19 21.96 L9.81 21.96 L9.19 19.17 L8.91 19.05 L6.50 20.59 L3.41 17.50 L4.95 15.09 L4.83 14.81 L2.04 14.19 L2.04 9.81 L4.83 9.19 L4.95 8.91 L3.41 6.50 L6.50 3.41 L8.91 4.95 Z M15.4 12 A3.4 3.4 0 1 0 8.6 12 A3.4 3.4 0 1 0 15.4 12 Z"/></svg></button>
     </nav>
   </div>
 
@@ -532,6 +533,15 @@
     </section>
   </section>
 
+  <section class="fg-tab is-off" id="tab-sistema" role="tabpanel" aria-labelledby="btn-sistema">
+    <nav class="fg-subtabs" role="tablist" aria-label="Sistema">
+      <button type="button" role="tab" class="fg-subbtn is-on" id="btn-sis-salud" aria-selected="true" aria-controls="sis-salud">Salud del sistema</button>
+      <button type="button" role="tab" class="fg-subbtn" id="btn-sis-acerca" aria-selected="false" aria-controls="sis-acerca">Acerca de</button>
+    </nav>
+    <div class="fg-sub" id="sis-salud" role="tabpanel" aria-labelledby="btn-sis-salud"></div>
+    <div class="fg-sub is-off" id="sis-acerca" role="tabpanel" aria-labelledby="btn-sis-acerca"></div>
+  </section>
+
   </div>
   <dialog id="adm-dialogo" class="fg-dialog"></dialog>
 </div>
@@ -540,5 +550,6 @@
 <script src="shim.js"></script>
 <script src="page.js"></script>
 <script src="admin.js"></script>
+<script src="sistema.js"></script>
 </body>
 </html>

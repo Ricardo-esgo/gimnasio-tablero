@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+os.environ.setdefault("LOGS_ARCHIVO", "false")   # las pruebas no escriben en <datos>/logs (la de logs lo enciende con una carpeta temporal)
 import shutil
 import sys
 import tempfile

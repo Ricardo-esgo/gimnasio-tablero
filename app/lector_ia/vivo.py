@@ -21,6 +21,7 @@ import threading
 import time
 
 import config as CF
+import logs as LG
 import secretos as SE
 from lector_tg import almacen as AL
 from lector_tg import grupos as GR
@@ -39,7 +40,9 @@ DIAS_REVISAR = 3                       # cuánto hacia atrás se buscan reportes
 
 
 def log(msg):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+    linea = time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
+    print(linea, flush=True)
+    LG.anotar("ia", linea)                # también al archivo <datos>/logs (lo lee la pantalla Salud del sistema)
 
 
 class Vivo:
@@ -511,6 +514,7 @@ def correr(entorno=os.environ, parar=lambda: False):
     import monitor
     from .ejecutor import ClaudeCLI
     db_dir = CF.texto("DB_DIR", "/datos", entorno)
+    LG.marcar_inicio("ia", entorno)
     carpeta = os.path.join(db_dir, "telegram")
     fotos_dir = entorno.get("TG_FOTOS_DIR") or None
     reglas = receptor.reglas_desde_entorno(entorno)

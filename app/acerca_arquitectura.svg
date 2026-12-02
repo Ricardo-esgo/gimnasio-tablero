@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-labelledby="dg-t dg-d" class="dg" focusable="false">
+  <title id="dg-t">Arquitectura del sistema</title>
+  <desc id="dg-d">Un navegador entra al Tablero. El Receptor de Telegram habla con Telegram y la Lectura con Claude habla con Claude. Los tres contenedores comparten la carpeta de datos dentro del NAS. Un monitor externo recibe avisos de que cada contenedor sigue vivo y GitHub publica las imágenes.</desc>
+  <defs>
+    <marker id="dg-f" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker>
+  </defs>
+  <style>
+    .dg { color: var(--color-fg-muted); font-family: inherit; }
+    .dg .caja { fill: var(--color-panel); stroke: var(--color-fg-muted); stroke-width: 1.4; }
+    .dg .nas { fill: none; stroke: var(--color-border-line); stroke-width: 1.4; }
+    .dg .tercero { fill: var(--color-panel); stroke: var(--color-fg-muted); stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .dg .volumen { fill: var(--color-bg); stroke: var(--color-fg-muted); stroke-width: 1.4; }
+    .dg .t { fill: var(--color-fg); font-size: 13px; font-weight: 600; text-anchor: middle; }
+    .dg .s { fill: var(--color-fg-muted); font-size: 11px; text-anchor: middle; }
+    .dg .e { fill: var(--color-fg-muted); font-size: 11px; }
+    .dg .tag { fill: var(--color-fg-muted); font-size: 10px; text-anchor: middle; font-style: italic; }
+    .dg .l { stroke: currentColor; stroke-width: 1.4; fill: none; }
+    .dg .nom { fill: var(--color-fg-muted); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+  </style>
+
+  <!-- terceros y navegador (fila superior) -->
+  <rect class="caja" x="30" y="14" width="170" height="58" rx="8"/>
+  <text class="t" x="115" y="39">Navegador</text><text class="s" x="115" y="57">admin · user · invitado</text>
+  <rect class="tercero" x="235" y="14" width="170" height="58" rx="8"/>
+  <text class="t" x="320" y="36">Telegram</text><text class="s" x="320" y="51">grupos y bot (API)</text><text class="tag" x="320" y="65">servicio de terceros</text>
+  <rect class="tercero" x="440" y="14" width="170" height="58" rx="8"/>
+  <text class="t" x="525" y="36">Claude</text><text class="s" x="525" y="51">Anthropic (IA)</text><text class="tag" x="525" y="65">servicio de terceros</text>
+
+  <!-- NAS -->
+  <rect class="nas" x="14" y="100" width="612" height="212" rx="12"/>
+  <text class="nom" x="28" y="306">NAS · Docker Compose</text>
+
+  <rect class="caja" x="30" y="130" width="170" height="86" rx="8"/>
+  <text class="t" x="115" y="150">Tablero</text><text class="s" x="115" y="166">pantallas · API · SQLite</text><text class="s" x="115" y="180">pagos automáticos</text><text class="s" x="115" y="194">respaldos</text>
+  <rect class="caja" x="235" y="130" width="170" height="86" rx="8"/>
+  <text class="t" x="320" y="150">Receptor de Telegram</text><text class="s" x="320" y="166">guarda mensajes y fotos</text><text class="s" x="320" y="180">envía los avisos del bot</text><text class="s" x="320" y="194">limpia fotos viejas</text>
+  <rect class="caja" x="440" y="130" width="170" height="86" rx="8"/>
+  <text class="t" x="525" y="150">Lectura con Claude</text><text class="s" x="525" y="166">lee cierres y gastos</text><text class="s" x="525" y="180">registra por la API</text><text class="s" x="525" y="194">voz con Whisper (local)</text>
+
+  <rect class="volumen" x="30" y="256" width="580" height="40" rx="8"/>
+  <text class="t" x="320" y="274">/datos · carpeta compartida</text><text class="s" x="320" y="289">kpis.db · mensajes.db · fotos · respaldos · logs · manual.pdf</text>
+
+  <!-- conexiones -->
+  <path class="l" d="M115 72 V130" marker-end="url(#dg-f)" marker-start="url(#dg-f)"/><text class="e" x="123" y="92">HTTPS</text>
+  <path class="l" d="M320 72 V130" marker-end="url(#dg-f)" marker-start="url(#dg-f)"/><text class="e" x="328" y="92">mensajes · avisos</text>
+  <path class="l" d="M525 72 V130" marker-end="url(#dg-f)" marker-start="url(#dg-f)"/><text class="e" x="533" y="92">lee y contesta</text>
+  <path class="l" d="M115 216 V256"/><path class="l" d="M320 216 V256"/><path class="l" d="M525 216 V256"/>
+
+  <!-- fila inferior: monitor y GitHub -->
+  <rect class="tercero" x="110" y="338" width="220" height="50" rx="8"/>
+  <text class="t" x="220" y="359">Uptime Kuma</text><text class="s" x="220" y="373">monitor externo · «sigo vivo»</text>
+  <rect class="tercero" x="360" y="338" width="220" height="50" rx="8"/>
+  <text class="t" x="470" y="359">GitHub</text><text class="s" x="470" y="373">publica las imágenes Docker</text>
+  <path class="l" d="M220 312 V338" marker-start="url(#dg-f)"/><text class="e" x="228" y="329">avisos push</text>
+  <path class="l" d="M470 338 V312" marker-end="url(#dg-f)"/><text class="e" x="478" y="329">descarga</text>
+</svg>

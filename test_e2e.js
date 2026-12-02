@@ -23,6 +23,7 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   await entrar('Dan', 'clave-dan');
   ok(await page.isHidden('#btn-revision'), 'Dan no ve Revisión');
   ok(await page.isHidden('#btn-datos'), 'Dan no ve Datos');
+  ok(await page.isHidden('#btn-sistema'), 'Dan no ve el engrane');
   ok(await page.isVisible('#btn-mesmeta') && await page.isVisible('#btn-resumen'), 'Dan ve Meta del mes e Indicadores');
   ok(await page.isVisible('#tab-mesmeta'), 'todos aterrizan en Meta del mes');
   await page.goto(BASE + '/#revision'); await page.reload(); await page.waitForSelector('#app:not([hidden])');
@@ -341,6 +342,27 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   await page.waitForSelector('#rec-tabla tbody tr[data-id]', { state: 'detached' });
   ok(true, 'gasto recurrente creado, editado y eliminado');
   await page.screenshot({ path: FOTOS + '/7-recurrentes.png', fullPage: true });
+
+  // Engrane (solo admin): Salud del sistema y Acerca de
+  console.log('Engrane');
+  const botones = await page.$$eval('.fg-tabs button:not([hidden])', (bs) => bs.map((x) => x.id));
+  ok(botones[botones.length - 1] === 'btn-sistema' && (await page.locator('#btn-sistema').innerText()).trim() === '', 'el engrane es el último del menú y no lleva nombre');
+  await page.click('#btn-sistema');
+  await page.waitForSelector('#sis-tarjetas .sis-card');
+  ok(await page.isVisible('#sis-salud') && (await page.getAttribute('#btn-sis-salud', 'aria-selected')) === 'true', 'el engrane abre en Salud del sistema');
+  const salud = await page.locator('#sis-salud').innerText();
+  ok(['Estado general', 'Servicios', 'Registros por revisar', 'Telegram y lectura', 'Pagos automáticos', 'Respaldos', 'Disco y datos', 'Registro de eventos'].every((t) => salud.includes(t)), 'Salud del sistema muestra todas sus secciones');
+  await page.waitForSelector('#sis-log-lista .sis-log');
+  await page.selectOption('#sis-log-servicio', 'tablero');
+  await page.fill('#sis-log-buscar', 'login correcto');
+  await page.waitForFunction(() => [...document.querySelectorAll('#sis-log-lista .sis-log')].some((e) => e.textContent.includes('login correcto')));
+  ok(true, 'el log muestra y filtra lo que escribe el tablero');
+  await page.click('#btn-sis-acerca');
+  await page.waitForSelector('#ac-arq svg');
+  const acerca = await page.locator('#sis-acerca').innerText();
+  ok(['Versión (sha)', 'Fecha del paquete', 'Horas en línea', 'Arquitectura', 'Ricardo españa powered by Claude pro', 'Manual de usuario'].every((t) => acerca.includes(t)), 'Acerca de muestra versión, fechas, horas, arquitectura, leyenda y manual');
+  ok(await page.locator('#btn-manual').isDisabled(), 'sin manual.pdf el botón de manual queda deshabilitado');
+  await page.screenshot({ path: FOTOS + '/8-acerca.png', fullPage: true });
   await page.click('#btnSalir');
 
   // Lupe (inactiva) no puede entrar; Dan sigue bien

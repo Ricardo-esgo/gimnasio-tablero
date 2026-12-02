@@ -1,6 +1,7 @@
 """Valores por omisión, claves guardadas, lanzador por SERVICIO y revisión de salud."""
 import datetime
 import os
+os.environ.setdefault("LOGS_ARCHIVO", "false")   # las pruebas no escriben en <datos>/logs (la de logs lo enciende con una carpeta temporal)
 import stat
 import tempfile
 import unittest

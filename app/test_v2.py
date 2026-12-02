@@ -739,6 +739,78 @@ class Servidor(unittest.TestCase):
         self.assertEqual(set(l), {200})
 
 
+    # --- engrane: Salud del sistema, logs, Acerca de y manual.pdf (solo admin)
+    RUTAS_ENGRANE = ("/api/admin/salud-sistema", "/api/admin/logs", "/api/admin/acerca", "/api/admin/manual.pdf")
+
+    def test_engrane_solo_para_admin(self):
+        for ruta in self.RUTAS_ENGRANE:
+            self.assertEqual(self.llamar("GET", ruta)[0], 401, ruta)
+            self.assertEqual(self.llamar("GET", ruta, cookie=self.entrar("dan", "clave-dan"))[0], 403, ruta)
+        ck = self.entrar()
+        for ruta in self.RUTAS_ENGRANE[:3]:
+            self.assertEqual(self.llamar("GET", ruta, cookie=ck)[0], 200, ruta)
+
+    def test_salud_del_sistema_trae_todas_las_secciones(self):
+        st, j, _ = self.llamar("GET", "/api/admin/salud-sistema", cookie=self.entrar())
+        self.assertEqual(st, 200)
+        for clave in ("general", "puntos", "servicios", "revision", "telegram", "pagos", "respaldos", "disco", "base", "config", "generado"):
+            self.assertIn(clave, j)
+        self.assertEqual([x["id"] for x in j["servicios"]], ["tablero", "telegram", "ia"])
+        self.assertEqual(j["servicios"][0]["estado"], "ok")
+        self.assertIs(j["config"]["api_escritura"], True)
+        self.assertNotIn("tw", json.dumps(j["config"]).replace('"api_escritura"', ""))      # solo dice si la clave existe, nunca su valor
+
+    def test_logs_por_la_api_con_filtros_y_validacion(self):
+        ck = self.entrar()
+        S.log("AVISO: prueba-del-engrane uno")
+        S.log("ERROR: prueba-del-engrane dos")
+        st, j, _ = self.llamar("GET", "/api/admin/logs?servicio=tablero&buscar=prueba-del-engrane", cookie=ck)
+        self.assertEqual(st, 200)
+        self.assertEqual([x["nivel"] for x in j["lineas"]], ["aviso", "error"])
+        self.assertTrue(j["activo"])
+        st, j, _ = self.llamar("GET", "/api/admin/logs?nivel=error&buscar=prueba-del-engrane", cookie=ck)
+        self.assertEqual([x["texto"] for x in j["lineas"]], ["ERROR: prueba-del-engrane dos"])
+        for malo in ("servicio=otro", "nivel=grave", "n=muchas", "servicio=../../etc"):
+            self.assertEqual(self.llamar("GET", "/api/admin/logs?" + malo, cookie=ck)[0], 422, malo)
+
+    def test_acerca_de(self):
+        st, j, _ = self.llamar("GET", "/api/admin/acerca", cookie=self.entrar())
+        self.assertEqual(st, 200)
+        self.assertEqual(j["leyenda"], "Ricardo españa powered by Claude pro")
+        self.assertTrue(j["paquete"])
+        self.assertIn("<svg", j["diagrama"])
+        self.assertEqual([x["id"] for x in j["en_linea"]], ["tablero", "telegram", "ia"])
+        self.assertEqual(j["manual"]["nombre"], "manual.pdf")
+
+    def _manual(self, ck):
+        c = http.client.HTTPConnection("127.0.0.1", self.puerto, timeout=15)
+        c.request("GET", "/api/admin/manual.pdf", headers={"Cookie": ck})
+        r = c.getresponse()
+        cuerpo = r.read()
+        cab = {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        return r.status, cab, cuerpo
+
+    def test_manual_pdf_siempre_en_la_carpeta_de_datos(self):
+        ck = self.entrar()
+        ruta = os.path.join(S.DB_DIR, "manual.pdf")
+        self.addCleanup(lambda: os.path.exists(ruta) and os.remove(ruta))
+        self.assertEqual(self.llamar("GET", "/api/admin/manual.pdf", cookie=ck)[0], 404)
+        self.assertFalse(self.llamar("GET", "/api/admin/acerca", cookie=ck)[1]["manual"]["existe"])
+        with open(ruta, "wb") as f:
+            f.write(b"esto no es un pdf")
+        self.assertEqual(self.llamar("GET", "/api/admin/manual.pdf", cookie=ck)[0], 415)       # solo se sirve si de verdad es un PDF
+        with open(ruta, "wb") as f:
+            f.write(b"%PDF-1.4\n%contenido de prueba\n")
+        st, cab, cuerpo = self._manual(ck)
+        self.assertEqual(st, 200)
+        self.assertEqual(cab["content-type"], "application/pdf")
+        self.assertIn("inline", cab["content-disposition"])
+        self.assertTrue(cuerpo.startswith(b"%PDF-"))
+        self.assertTrue(self.llamar("GET", "/api/admin/acerca", cookie=ck)[1]["manual"]["existe"])
+        self.assertEqual(self.llamar("GET", "/api/admin/manual.pdf?archivo=../../etc/passwd", cookie=ck)[0], 200)   # ningún parámetro cambia el archivo
+
+
 class SecretosDelTablero(unittest.TestCase):
     """Las tres claves que el compose no define se crean solas y se guardan; las que sí define mandan."""
     CLAVES = ("SECRETO", "SECRETO_FIJO", "TOKEN_ESCRITURA", "TOKEN_LECTURA", "DB_DIR")
@@ -751,9 +823,14 @@ class SecretosDelTablero(unittest.TestCase):
         S.TOKEN_ESCRITURA = S.TOKEN_LECTURA = ""
         self.antes_env = {k: os.environ.pop(k, None) for k in ("SESSION_SECRET", "SERVICIO")}
         self.addCleanup(lambda: [os.environ.__setitem__(k, v) for k, v in self.antes_env.items() if v is not None])
-        self.log = []
+        self.log, self.solo_pantalla = [], []
+
+        def registrar(msg, archivo=True):
+            self.log.append(msg)
+            if not archivo:
+                self.solo_pantalla.append(msg)
         self.original_log = S.log
-        S.log = self.log.append
+        S.log = registrar
         self.addCleanup(setattr, S, "log", self.original_log)
 
     def test_primera_vez_las_crea_guarda_y_muestra_las_de_la_api_pero_no_la_de_sesion(self):
@@ -765,6 +842,8 @@ class SecretosDelTablero(unittest.TestCase):
         texto = "\n".join(self.log)
         self.assertIn(esc, texto)
         self.assertNotIn(S.SECRETO.decode(), texto)
+        self.assertTrue([m for m in self.solo_pantalla if esc in m])                         # la clave sale en pantalla, pero nunca va al archivo de log
+        self.assertFalse([m for m in self.log if esc in m and m not in self.solo_pantalla])
         carpeta = os.path.join(self.carpeta, "secretos")
         self.assertEqual(sorted(os.listdir(carpeta)), ["api_token_escritura", "api_token_lectura", "session_secret"])
         for f in os.listdir(carpeta):

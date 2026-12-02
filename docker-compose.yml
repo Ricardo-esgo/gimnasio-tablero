@@ -32,6 +32,8 @@ services:
       # PAGOS_HORA: "6"                                hora local del proceso diario de pagos
       # PAGOS_FORMA_NOMINA: efectivo                   «efectivo» o «electronico»: cómo se registran nómina y bono
       # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_TABLERO:-} dirección «push» de tu monitor (Uptime Kuma)
+      # LOGS_ARCHIVO: "true"                          el log también se guarda en <datos>/logs (lo lee Salud del sistema); lo mismo vale para los tres servicios
+      # LOG_DIAS: "14"                                días que se conservan los archivos de log
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env (carpeta de datos del servidor)}:/datos
 

@@ -31,7 +31,9 @@ COPY . /app
 # Qué corre lo decide SERVICIO (aquí «ia» por omisión; ver arranque.py). Un `command:` o un `healthcheck:` del compose siguen mandando sobre estos.
 # Para solo tener la imagen quieta (simulaciones con `docker exec`): command: ["sleep", "infinity"]
 ARG VERSION=
-ENV VERSION_IMAGEN=${VERSION}
+ARG FECHA_IMAGEN=
+ENV VERSION_IMAGEN=${VERSION} \
+    FECHA_IMAGEN=${FECHA_IMAGEN}
 ENV SERVICIO=ia \
     TZ=America/Mexico_City
 
