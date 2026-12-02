@@ -2005,5 +2005,54 @@ class GastosSinEsperas(GastosEnVivo):
         self.assertEqual(len(self.sombra(v)), 1, "y al terminar la lectura el ticket se registra")
 
 
+class HilosConSuPropiaConexion(unittest.TestCase):
+    """En producción las imágenes, los gastos y la voz corren en hilos propios. SQLite solo deja usar una conexión en el hilo que la creó:
+    si el hilo principal crea el lector y lo entrega a otro hilo, cada vuelta falla con «ProgrammingError … same thread»."""
+    CHATS = {-1: {"alias": "cierres", "tipos": ["cierre"]}, -2: {"alias": "operaciones", "tipos": ["gasto"]}}
+
+    class Clasifica:
+        def preguntar(self, prompt, fotos=()):
+            return {"tipo": "cierre", "seguridad": "alta"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.registro = []
+        original = VI.log
+        VI.log = self.registro.append
+        self.addCleanup(lambda: setattr(VI, "log", original))
+
+    def crear(self):
+        return VI.Vivo(AL.Almacen(self.tmp.name), self.CHATS, GR.Reglas(ZONA), None, os.path.join(self.tmp.name, "lecturas"),
+                       clasificador=self.Clasifica(), gastos=True)
+
+    def correr(self, preparar):
+        import threading
+        vueltas, listo = [], threading.Event()
+
+        def trabajo(v):
+            v = v if v is not None else self.principal
+            v.ciclo_imagenes()
+            v.ciclo_gastos()
+            vueltas.append(1)
+            if len(vueltas) >= 3:
+                listo.set()
+        parar = lambda: listo.is_set()
+        t = VI._hilo("prueba", trabajo, 0.01, parar, preparar)
+        listo.wait(3)
+        listo.set()
+        t.join(2)
+        return vueltas
+
+    def test_cada_hilo_abre_su_propia_conexion_y_no_falla(self):
+        self.assertGreaterEqual(len(self.correr(self.crear)), 3)
+        self.assertEqual([x for x in self.registro if "ERROR" in x], [])
+
+    def test_una_conexion_creada_en_otro_hilo_si_falla_y_queda_en_el_registro(self):
+        self.principal = self.crear()                        # lo que hacía el arranque antes: crear aquí y usar en el hilo
+        self.correr(None)
+        self.assertTrue(any("same thread" in x for x in self.registro), self.registro)
+
+
 if __name__ == "__main__":
     unittest.main()

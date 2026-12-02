@@ -492,12 +492,17 @@ def recordatorios_activos(entorno):
     return CF.si("RECORDATORIOS_AUTOMATICOS", True, entorno) and _si(entorno, "IA_RECORDATORIOS")
 
 
-def _hilo(nombre, trabajo, pausa, parar):
-    """Repite `trabajo()` hasta que se pida parar. `trabajo` regresa True si hizo algo (entonces no se descansa) o False/None si no había nada."""
+def _hilo(nombre, trabajo, pausa, parar, preparar=None):
+    """Repite `trabajo(objeto)` hasta que se pida parar. `trabajo` regresa True si hizo algo (entonces no se descansa) o False/None si no había nada.
+    `preparar()` (opcional) crea ese objeto DENTRO del hilo: una conexión de SQLite solo puede usarse en el hilo que la creó, por eso cada hilo
+    abre la suya aquí y no la recibe ya hecha del hilo principal. Si no se puede preparar, avisa y lo reintenta."""
     def vuelta():
+        objeto = None
         while not parar():
             try:
-                hizo = trabajo()
+                if objeto is None and preparar is not None:
+                    objeto = preparar()
+                hizo = trabajo(objeto)
             except Exception as e:
                 log(f"ERROR en el hilo «{nombre}»: {type(e).__name__}: {e}")
                 time.sleep(5)
@@ -563,16 +568,17 @@ def correr(entorno=os.environ, parar=lambda: False):
     monitor.iniciar(entorno, lambda: salud(entorno), log, parar=parar)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
         + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte de cierre se lee cuando pasan {espera:g} s desde que llegó su última imagen (los mensajes se agrupan si llegan con menos de {reglas.ventana_seg / 60:g} min entre sí). Cada imagen del chat de cierres se clasifica al llegar: {'sí' if clasificar else 'no'}. Botones en las preguntas de gastos: {'sí' if botones else 'no'}. Notas de voz: {'sí (' + motor_voz.modelo + ')' if motor_voz else 'no'}.")
+    # Cada hilo crea su Vivo (y con él su conexión a la base) dentro del propio hilo: SQLite no deja usar en un hilo una conexión creada en otro.
     if gastos:                                                                  # preguntas y respuestas de gastos: su propio hilo, su propia conexión
-        v_gastos = crear()
-        v_gastos.gastos.pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="gasto-claude")
-        _hilo("gastos", lambda: v_gastos.ciclo_gastos(), pausa, parar)
+        def para_gastos():
+            v = crear()
+            v.gastos.pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="gasto-claude")
+            return v
+        _hilo("gastos", lambda v: v.ciclo_gastos(), pausa, parar, para_gastos)
     if motor_voz:                                                               # Whisper tarda: nunca detiene a los demás
-        v_voz = crear()
-        _hilo("voz", lambda: v_voz.ciclo_voz(), pausa, parar)
+        _hilo("voz", lambda v: v.ciclo_voz(), pausa, parar, crear)
     if clasificar:
-        v_img = crear()
-        _hilo("imagenes", lambda: v_img.ciclo_imagenes() or False, pausa, parar)
+        _hilo("imagenes", lambda v: v.ciclo_imagenes() or False, pausa, parar, crear)
     while not parar():                                                          # el hilo principal: cierres, aclaraciones, recordatorios
         try:
             vivo.ciclo_cierres()

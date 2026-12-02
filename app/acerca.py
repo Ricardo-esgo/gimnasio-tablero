@@ -13,7 +13,7 @@ import time
 
 import logs as LG
 
-PAQUETE_FECHA = "2026-12-02T14:48:00-06:00"        # ← ACTUALIZAR en cada paquete (se re-estampa al generarlo)
+PAQUETE_FECHA = "2026-12-02T17:30:00-06:00"        # ← ACTUALIZAR en cada paquete (se re-estampa al generarlo)
 LEYENDA = "Ricardo españa powered by Claude pro"
 MANUAL = "manual.pdf"                              # siempre con este nombre y siempre en la carpeta de datos (DB_DIR); no se configura
 DIAGRAMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acerca_arquitectura.svg")
