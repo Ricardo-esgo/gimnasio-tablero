@@ -40,16 +40,20 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
 
-      # sha corto del commit: es la «Versión» que la pantalla de QA muestra junto al título.
+      # sha corto del commit (la «Versión» que muestra QA y Acerca de) y la fecha de publicación de la imagen (Acerca de).
       - id: ver
-        run: echo "corto=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "corto=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "fecha=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
           context: ./app
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: VERSION=${{ steps.ver.outputs.corto }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.corto }}
+            FECHA_IMAGEN=${{ steps.ver.outputs.fecha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -76,9 +80,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-      # sha corto del commit: es la «Versión» que la pantalla de QA muestra junto al título.
+      # sha corto del commit (la «Versión» que muestra QA y Acerca de) y la fecha de publicación de la imagen (Acerca de).
       - id: ver
-        run: echo "corto=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "corto=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "fecha=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
@@ -86,7 +92,9 @@ jobs:
           file: ./app/Dockerfile.ia
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: VERSION=${{ steps.ver.outputs.corto }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.corto }}
+            FECHA_IMAGEN=${{ steps.ver.outputs.fecha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=ia
