@@ -96,6 +96,21 @@ Es idempotente (cada pago tiene una llave única: no se duplica, y uno que borra
 
 **Acerca de**: horas en línea, fecha de publicación de la imagen (`FECHA_IMAGEN`, la pone GitHub al compilar), sha de la versión, fecha y hora del paquete (`PAQUETE_FECHA` en `app/acerca.py`, que se actualiza en cada paquete), un párrafo y un diagrama de la arquitectura con los terceros (Telegram y Claude), la leyenda «Ricardo españa powered by Claude pro» y el botón **Manual de usuario**. El botón abre siempre `/datos/manual.pdf` (no se configura la ubicación ni el nombre); si el archivo no existe aparece desactivado.
 
+## DNS de los contenedores (`resolv.conf`)
+El receptor de Telegram y la lectura con Claude necesitan encontrar `api.telegram.org` y `api.anthropic.com` (y la lectura, además, al contenedor `tablero`). En algunos servidores (p. ej. un NAS con Tailscale) el DNS que Docker reparte no se puede leer o no llega a Internet y se nota así: **el receptor no llega a Telegram, la lectura no llega a Claude o al tablero, y en los registros aparecen errores de «name resolution» o «Temporary failure in name resolution»**, aunque haya Internet.
+
+Por eso el compose monta `<carpeta de datos>/resolv.conf` como `/etc/resolv.conf` de esos dos servicios, y un paso de un solo uso (`dns-inicial`, se enciende solo con `--profile telegram` o `--profile ia`) **crea ese archivo la primera vez si no existe**. Nunca lo reescribe: si ya existe, el que vale es el tuyo. Si en su lugar hay una carpeta vacía con ese nombre (la que crea Docker cuando el archivo falta), la cambia por el archivo.
+
+El contenido por omisión son tres líneas:
+```
+nameserver 127.0.0.11   # el DNS de Docker: resuelve los nombres de los contenedores («tablero») y consulta el DNS del servidor
+nameserver 1.1.1.1      # respaldo público (Cloudflare)
+nameserver 8.8.8.8      # respaldo público (Google)
+```
+Se consultan en orden. **Conserva la primera línea:** sin ella los contenedores ya no resuelven el nombre `tablero`.
+
+**Si los componentes no se comunican en tu red**, edita `<carpeta de datos>/resolv.conf` según tu instalación (p. ej. el DNS de tu router o el de tu oficina) y haz `docker compose restart lector-telegram lector-ia`. Para comprobar que un contenedor resuelve: `docker exec lector-ia python -c "import socket; print(socket.gethostbyname('tablero'))"`. Si el paso `dns-inicial` termina con error (`docker logs dns-inicial`), el motivo viene escrito (casi siempre: la carpeta de datos no es escribible por el usuario `PUID:PGID`; es la misma condición que necesita la base).
+
 ## La API de carga (`/api/v1`)
 
 Solo **agrega** registros nuevos y consulta. No modifica ni borra: eso se hace en la pantalla Revisión.
@@ -294,9 +309,10 @@ app/
   salud_sistema.py lecturas de salud para el engrane (solo lectura)
   acerca.py       datos de «Acerca de»; aquí se estampa PAQUETE_FECHA en cada paquete
   acerca_arquitectura.svg  diagrama de arquitectura
+  dns_inicial.py  paso de un solo uso (SERVICIO=dns): crea <datos>/resolv.conf si falta
   lector_tg/      receptor de Telegram, reportes, turnos, fechas e importador de WhatsApp
   lector_ia/      lectura con Claude: contrato, ejecutor, conciliación y simulación
-  test_v2.py      pruebas del tablero (test_tg.py: Telegram; test_ia.py: lectura; test_sistema.py: engrane)
+  test_v2.py      pruebas del tablero (test_tg.py: Telegram; test_ia.py: lectura; test_sistema.py: engrane; test_dns.py: DNS inicial)
 ```
 
 ## Cambiar el ícono de la pestaña

@@ -150,16 +150,19 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   ok(defOct === 'del mes', 'octubre (gastos completos y cierres revisados): resultado definitivo (' + defOct + ')');
   await page.click('#btn-revision');
   await page.waitForSelector('#rev-tabla-datos tbody tr[data-id]');
-  await page.selectOption('#rev-mes', '2026-10');
+  // Se espera la respuesta del servidor para octubre (si no, en una máquina lenta se desmarca una fila del mes anterior que sigue en pantalla).
+  await Promise.all([page.waitForResponse((r) => r.url().includes('/api/admin/revision') && r.url().includes('mes=2026-10')), page.selectOption('#rev-mes', '2026-10')]);
   await page.waitForFunction(() => document.querySelector('#rev-mes').value === '2026-10');
   await page.waitForSelector('#rev-tabla-datos tbody tr.is-locked');
+  const bloqueadasAntes = await page.locator('#rev-tabla-datos tbody tr.is-locked').count();
   await page.locator('#rev-tabla-datos tbody tr.is-locked input[type=checkbox]').first().uncheck();
-  await page.waitForSelector('#rev-tabla-datos tbody tr.is-edicion');
+  await page.waitForFunction((n) => document.querySelectorAll('#rev-tabla-datos tbody tr.is-locked').length < n, bloqueadasAntes);   // el servidor ya guardó
   const provOct = await resumenDe('2026-10');
   ok(provOct === 'provisional', 'al quitar la revisión de un cierre de octubre, su resultado pasa a provisional (' + provOct + ')');
   ok(!(await page.locator('.js-aviso-cierres').first().evaluate((e) => e.hidden)), 'aparece la nota de cierres sin revisar');
   await page.click('#btn-revision');
-  await page.selectOption('#rev-mes', '2026-10');
+  await page.waitForSelector('#rev-tabla-datos tbody tr[data-id]');
+  await Promise.all([page.waitForResponse((r) => r.url().includes('/api/admin/revision') && r.url().includes('mes=2026-10')), page.selectOption('#rev-mes', '2026-10')]);
   await page.waitForFunction(() => document.querySelector('#rev-mes').value === '2026-10');
   await page.waitForSelector('#rev-tabla-datos tbody tr.is-edicion');
   const fl = page.locator('#rev-tabla-datos tbody tr.is-edicion').first();

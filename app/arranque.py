@@ -3,6 +3,7 @@
   SERVICIO=tablero   python servidor.py                  el tablero y su API                (valor por omisión de la imagen normal)
   SERVICIO=telegram  python -m lector_tg                 el receptor de Telegram
   SERVICIO=ia        python -m lector_ia --vivo          la lectura con Claude              (valor por omisión de la imagen -ia)
+  SERVICIO=dns       python dns_inicial.py               paso de un solo uso: crea <datos>/resolv.conf si falta (ver dns_inicial.py)
 
 Antes de arrancar fija dos valores por omisión que el proceso necesita desde el principio: TZ (America/Mexico_City) y, para «ia», HOME
 (DB_DIR/lector_ia/home: ahí guarda su configuración Claude Code) cuando el HOME del contenedor no se puede escribir.
@@ -16,6 +17,7 @@ SERVICIOS = {
     "tablero": ["python", "servidor.py"],
     "telegram": ["python", "-m", "lector_tg"],
     "ia": ["python", "-m", "lector_ia", "--vivo"],
+    "dns": ["python", "dns_inicial.py"],
 }
 
 

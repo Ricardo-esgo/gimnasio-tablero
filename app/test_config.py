@@ -102,11 +102,12 @@ class Lanzador(unittest.TestCase):
     def test_cada_servicio_arranca_lo_suyo(self):
         self.assertEqual(self.lanzar({"SERVICIO": "telegram"}), ["python", "-m", "lector_tg"])
         self.assertEqual(self.lanzar({"SERVICIO": " IA "}), ["python", "-m", "lector_ia", "--vivo"])
+        self.assertEqual(self.lanzar({"SERVICIO": "dns"}), ["python", "dns_inicial.py"])
 
     def test_valor_no_valido_dice_cuales_hay(self):
         with self.assertRaises(SystemExit) as c:
             self.lanzar({"SERVICIO": "whatsapp"})
-        self.assertIn("tablero, telegram, ia", str(c.exception))
+        self.assertIn("tablero, telegram, ia, dns", str(c.exception))
 
     def test_zona_horaria_por_omision_y_respeta_la_del_compose(self):
         e = {}

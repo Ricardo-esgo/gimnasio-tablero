@@ -37,6 +37,21 @@ services:
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env (carpeta de datos del servidor)}:/datos
 
+  # Paso de un solo uso (se enciende solo con telegram o ia): crea <datos>/resolv.conf si no existe. NO lo toques ni lo quites.
+  # Ese archivo es el DNS del receptor y de la lectura (ver más abajo). Si ya existe, no lo cambia.
+  dns-inicial:
+    profiles: ["telegram", "ia"]
+    image: ${IMAGEN:?Define IMAGEN en el archivo .env}
+    pull_policy: always
+    container_name: dns-inicial
+    restart: "no"
+    user: "${PUID:-1007}:${PGID:-1007}"
+    healthcheck: { disable: true }
+    environment:
+      SERVICIO: dns
+    volumes:
+      - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos
+
   # Receptor de Telegram (opcional). Se enciende con:  docker compose --profile telegram up -d
   lector-telegram:
     profiles: ["telegram"]
@@ -45,7 +60,8 @@ services:
     container_name: lector-telegram
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
-    dns: ["1.1.1.1", "8.8.8.8"]                        # si el DNS del NAS (p. ej. Tailscale) no llega a los contenedores
+    depends_on:
+      dns-inicial: { condition: service_completed_successfully }
     environment:
       SERVICIO: telegram                               # lo que lo distingue del tablero
       TG_TOKEN: ${TG_TOKEN:-}                          # token del bot DE ESTE ambiente; solo vive en .env
@@ -63,6 +79,8 @@ services:
       # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_RECEPTOR:-}
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos
+      # DNS: el archivo <datos>/resolv.conf lo crea dns-inicial si falta. Si en tu red los contenedores no se comunican, edítalo (README, sección «DNS de los contenedores»).
+      - ${DATOS_RUTA_HOST}/resolv.conf:/etc/resolv.conf:ro
       # - ${TG_FOTOS_RUTA_HOST}:/fotos
 
   # Lector con Claude (opcional). Se enciende con:  docker compose --profile ia up -d
@@ -73,6 +91,8 @@ services:
     container_name: lector-ia
     restart: unless-stopped
     user: "${PUID:-1007}:${PGID:-1007}"
+    depends_on:
+      dns-inicial: { condition: service_completed_successfully }
     environment:
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       TG_CHATS: ${TG_CHATS:-}                          # los mismos que el receptor
@@ -97,3 +117,4 @@ services:
       # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_LECTOR_IA:-}
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env}:/datos
+      - ${DATOS_RUTA_HOST}/resolv.conf:/etc/resolv.conf:ro      # el mismo DNS que el receptor (lo crea dns-inicial si falta)

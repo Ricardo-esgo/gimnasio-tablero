@@ -9,17 +9,20 @@ Este documento lista todas las variables de cada servicio del proyecto. Sirve pa
 - Los valores por omisión viven dentro de la imagen y del código, no en el compose. Cambiar el compose no los cambia; solo los sustituye para ese servicio.
 - Qué proceso corre cada contenedor lo decide **`SERVICIO`** (ver más abajo). El compose de ejemplo (`docker-compose.yml`) ya viene reducido a lo obligatorio.
 
-## Los tres servicios
+## Los tres servicios (y un paso de un solo uso)
 
 | Servicio | Imagen | `SERVICIO` | Proceso que arranca | Chequeo de salud (ya viene en la imagen) |
 |---|---|---|---|---|
 | Tablero | normal (`gimnasio-tablero`) | `tablero` (por omisión de la imagen) | `python servidor.py` | responde `/salud` en su puerto |
 | Receptor de Telegram | normal (la misma) | **`telegram`** (hay que escribirlo) | `python -m lector_tg` | su latido tiene menos de 3 min |
 | Lector con Claude | `-ia` (`gimnasio-tablero-ia`) | `ia` (por omisión de la imagen) | `python -m lector_ia --vivo` | su latido tiene menos de 15 min |
+| DNS inicial (un solo uso) | normal (la misma) | **`dns`** (el compose ya lo trae como `dns-inicial`) | `python dns_inicial.py`: crea `<datos>/resolv.conf` si no existe y termina | no aplica (termina al acabar) |
 
 Chequeo de todas las imágenes (se puede sustituir declarando `healthcheck:` en el compose): cada **60 s**, espera de **10 s**, **3** reintentos, **120 s** de margen de arranque. Para apagarlo: `healthcheck: { disable: true }`. Para cambiar un solo valor se declara solo ese (`healthcheck: { start_period: 300s }`) y los demás se heredan de la imagen. (Docker documenta que un campo sin valor hereda el de la imagen; la primera vez conviene comprobarlo con `docker inspect <contenedor>`.)
 
 Un `command:` escrito en el compose sustituye al proceso de `SERVICIO`.
+
+**`resolv.conf` (DNS del receptor y de la lectura).** El compose monta `<datos>/resolv.conf` como `/etc/resolv.conf` del receptor y de la lectura con Claude, y el paso `dns-inicial` lo crea la primera vez si falta (Docker, en cambio, crearía una *carpeta* con ese nombre y el contenedor no arrancaría). Si el archivo ya existe no se toca. No lleva variables: se edita el archivo. Ver README, «DNS de los contenedores».
 
 ---
 
