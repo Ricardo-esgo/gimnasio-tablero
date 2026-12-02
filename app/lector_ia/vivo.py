@@ -1,18 +1,23 @@
 """Ciclo en vivo de la lectura: toma los reportes que llegaron por Telegram, los lee con Claude, hace las cuentas y los registra en el tablero.
 
-  reporte listo (unos segundos sin mensajes nuevos y fotos descargadas) -> lectura -> cierre(s) -> API  (o archivo `sombra.jsonl`)
-  Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (1 min) entre uno y otro, pero ya no se espera ese tiempo para leerlo:
-  se atiende en cuanto pasan IA_ESPERA_SEG (20 s) sin mensajes nuevos. Si después llega algo más del mismo reporte se atiende solo lo nuevo.
+  reporte listo (pasa IA_ESPERA_SEG = 1 min desde que llegó su última imagen, fotos descargadas y clasificadas) -> lectura -> cierre(s) -> API  (o `sombra.jsonl`)
+  Un reporte agrupa los mensajes que llegan con menos de TG_VENTANA_MIN (1 min) entre uno y otro. Si después llega algo más del mismo reporte se atiende solo lo nuevo.
+
+Para que el bot se sienta rápido, el trabajo se reparte en hilos que no se esperan entre sí (cada uno con su propia conexión a la base):
+  voz (Whisper) · imágenes (Claude dice enseguida si cada foto del chat de cierres es de un cierre) · gastos (preguntas y respuestas del formulario, sin esperas)
+  · cierres (la lectura larga con Claude, las aclaraciones con el autor y los recordatorios).
 
 Modos (IA_MODO): «sombra» calcula y guarda lo que registraría en DB_DIR/lector_ia/sombra.jsonl sin tocar el tablero;
 «real» (por omisión) lo manda a la API. Los errores se avisan en el chat de operaciones por la cola de salida del receptor (este programa no tiene el token del bot).
 """
+import concurrent.futures
 import copy
 import datetime
 import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 
 import config as CF
@@ -22,6 +27,7 @@ from lector_tg import grupos as GR
 
 from . import aclarar as AC
 from . import gastos as GA
+from . import imagenes as IM
 from . import proceso as PR
 from . import recordatorios as RE
 from . import voz as VZ
@@ -39,16 +45,17 @@ def log(msg):
 class Vivo:
     def __init__(self, almacen, chats, reglas, ejecutor, cache, modo="sombra", api=None, carpeta_sombra=None,
                  margen_seg=10, alias_alertas="operaciones", reloj=AL.ahora_utc, recordar=True, rng=None, aclarar=False, gastos=False,
-                 espera_seg=None, botones=True, gasto_rapidos=None, voz=None):
+                 espera_seg=None, botones=True, gasto_rapidos=None, voz=None, clasificador=None):
         self.al, self.chats, self.reglas, self.ejecutor, self.cache = almacen, chats, reglas, ejecutor, cache
         self.espera_seg = espera_seg                                  # None = la ventana del reporte + margen (comportamiento anterior)
         self.botones, self.gasto_rapidos = botones, gasto_rapidos     # botones de Telegram en las preguntas de gastos; opciones rápidas de «@gasto»
         self.modo, self.api, self.margen, self.alias_alertas, self.reloj = modo, api, margen_seg, alias_alertas, reloj
         alias_cierres = next((c["alias"] for c in chats.values() if "cierre" in c["tipos"]), None)
-        self.recordatorios = RE.Recordatorios(almacen, reglas.zona, alias_cierres, reglas.personal, rng) if recordar and alias_cierres else None
+        self.recordatorios = RE.Recordatorios(almacen, reglas.zona, alias_cierres, lambda: reglas.personal, rng) if recordar and alias_cierres else None
         self.aclaraciones = AC.Aclaraciones(almacen, chats, reglas.zona, reloj) if aclarar else None
         self.gastos = GA.Gastos(self) if gastos else None
         self.voz = VZ.Voz(self, voz) if voz is not None else None
+        self.imagenes = IM.Imagenes(self, clasificador) if clasificador is not None else None      # `clasificador`: algo con preguntar(prompt, fotos) -> dict
         if self.aclaraciones:
             self.aclaraciones.voz_pendiente = self.voz_pendiente             # `voz`: algo con transcribir(ruta) -> (texto, seguridad), por ejemplo voz.Whisper
         self.sombra = os.path.join(carpeta_sombra or os.path.dirname(cache), "sombra.jsonl")
@@ -104,11 +111,16 @@ class Vivo:
                     continue                                              # una foto aún no se descarga
                 if any(self.voz_pendiente(m) for m in ms):
                     continue                                              # una nota de voz aún no se transcribe
+                if any(self.imagen_pendiente(m, ahora) for m in ms):
+                    continue                                              # una foto aún no se clasifica
                 listos.append((c, g))
         return listos
 
     def voz_pendiente(self, m):
         return bool(self.voz and self.voz.pendiente(m))
+
+    def imagen_pendiente(self, m, ahora):
+        return bool(self.imagenes and self.imagenes.pendiente(m, ahora))
 
     # ---------- avisos
     def avisar(self, texto):
@@ -385,27 +397,40 @@ class Vivo:
             resultados.append(res)
         return next((x for x in resultados if x.startswith("error:")), "registrado" if "registrado" in resultados else "repetido")
 
-    # ---------- una vuelta
-    def ciclo(self):
-        ahora = self.reloj()
+    # ---------- una vuelta (cada parte tiene su propio ritmo; `ciclo` las junta, en este orden, para las pruebas y el modo sencillo)
+    def _paso(self, nombre, funcion, *args):
+        try:
+            funcion(*args)
+            return True
+        except Exception as e:
+            log(f"ERROR en {nombre}: {type(e).__name__}: {e}")
+            return False
+
+    def ciclo_voz(self, ahora=None):
+        """Transcribe notas de voz. -> cuántas atendió (0 = nada que hacer)."""
+        if not self.voz:
+            return 0
+        hechas = []
+        self._paso("la transcripción de voz", lambda a: hechas.append(self.voz.ciclo(a)), ahora or self.reloj())
+        return hechas[0] if hechas else 0
+
+    def ciclo_imagenes(self, ahora=None):
+        if self.imagenes:
+            self._paso("la clasificación de imágenes", self.imagenes.ciclo, ahora or self.reloj())
+
+    def ciclo_gastos(self, ahora=None):
+        """Preguntas y respuestas del formulario de gastos: sin esperas."""
+        if self.gastos:
+            self._paso("los gastos", self.gastos.ciclo, ahora or self.reloj())
+
+    def ciclo_cierres(self, ahora=None):
+        """Lo lento: reenvíos pedidos desde Revisión, aclaraciones con el autor, lectura de reportes con Claude y recordatorios. -> reportes atendidos."""
+        ahora = ahora or self.reloj()
         self.al.latido_lectura(ahora)
         hechos = 0
         self._aplicar_reenvios(ahora)
-        if self.voz:
-            try:
-                self.voz.ciclo(ahora)
-            except Exception as e:
-                log(f"ERROR en la transcripción de voz: {type(e).__name__}: {e}")
         if self.aclaraciones:
-            try:
-                self.aclaraciones.avanzar(ahora, log)
-            except Exception as e:
-                log(f"ERROR en las aclaraciones: {type(e).__name__}: {e}")
-        if self.gastos:
-            try:
-                self.gastos.ciclo(ahora)
-            except Exception as e:
-                log(f"ERROR en los gastos: {type(e).__name__}: {e}")
+            self._paso("las aclaraciones", self.aclaraciones.avanzar, ahora, log)
         for c, g in self.reportes_listos(ahora):
             try:
                 self.atender(c, g, ahora)
@@ -414,10 +439,28 @@ class Vivo:
                 log(f"ERROR inesperado con el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
                 self.avisar(f"Error inesperado al leer el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
                 self.al.marcar_procesados(g["mensajes"])
-        try:
-            self.recordar()
-        except Exception as e:
-            log(f"ERROR en los recordatorios: {type(e).__name__}: {e}")
+        self._paso("los recordatorios", self.recordar)
+        return hechos
+
+    def ciclo(self):
+        ahora = self.reloj()
+        self.al.latido_lectura(ahora)
+        self._aplicar_reenvios(ahora)
+        self.ciclo_voz(ahora)
+        self.ciclo_imagenes(ahora)
+        if self.aclaraciones:
+            self._paso("las aclaraciones", self.aclaraciones.avanzar, ahora, log)
+        self.ciclo_gastos(ahora)
+        hechos = 0
+        for c, g in self.reportes_listos(ahora):
+            try:
+                self.atender(c, g, ahora)
+                hechos += 1
+            except Exception as e:                                         # un reporte con problemas no detiene a los demás
+                log(f"ERROR inesperado con el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
+                self.avisar(f"Error inesperado al leer el reporte de {self._quien(g)}: {type(e).__name__}: {e}")
+                self.al.marcar_procesados(g["mensajes"])
+        self._paso("los recordatorios", self.recordar)
         return hechos
 
 
@@ -436,13 +479,40 @@ def salud(entorno=os.environ, maximo=900, ahora=None):
     return bool(r) and r[0] >= AL.iso((ahora or AL.ahora_utc()) - datetime.timedelta(seconds=maximo))
 
 
+def _si(entorno, clave, defecto="si"):
+    return (entorno.get(clave) or defecto).strip().lower() not in ("no", "0", "false", "apagado")
+
+
+def recordatorios_activos(entorno):
+    """RECORDATORIOS_AUTOMATICOS (por omisión true): false = el bot no manda los recordatorios del cierre que falta
+    (15:30 y 16:00, 23:00 y 23:30 entre semana; los del sábado tampoco). IA_RECORDATORIOS es el nombre anterior: si dice no, también los apaga."""
+    return CF.si("RECORDATORIOS_AUTOMATICOS", True, entorno) and _si(entorno, "IA_RECORDATORIOS")
+
+
+def _hilo(nombre, trabajo, pausa, parar):
+    """Repite `trabajo()` hasta que se pida parar. `trabajo` regresa True si hizo algo (entonces no se descansa) o False/None si no había nada."""
+    def vuelta():
+        while not parar():
+            try:
+                hizo = trabajo()
+            except Exception as e:
+                log(f"ERROR en el hilo «{nombre}»: {type(e).__name__}: {e}")
+                time.sleep(5)
+                continue
+            if not hizo:
+                time.sleep(pausa)
+    t = threading.Thread(target=vuelta, name=nombre, daemon=True)
+    t.start()
+    return t
+
+
 def correr(entorno=os.environ, parar=lambda: False):
     from lector_tg import receptor
     import monitor
     from .ejecutor import ClaudeCLI
     db_dir = CF.texto("DB_DIR", "/datos", entorno)
     carpeta = os.path.join(db_dir, "telegram")
-    al = AL.Almacen(carpeta, entorno.get("TG_FOTOS_DIR") or None)
+    fotos_dir = entorno.get("TG_FOTOS_DIR") or None
     reglas = receptor.reglas_desde_entorno(entorno)
     chats = receptor.leer_chats(entorno.get("TG_CHATS", ""))
     modo = CF.texto("IA_MODO", "real", entorno).lower()
@@ -460,28 +530,48 @@ def correr(entorno=os.environ, parar=lambda: False):
         os.makedirs(os.environ["HOME"], exist_ok=True)
     cache = os.path.join(db_dir, "lector_ia", "lecturas")
     ejecutor = ClaudeCLI(CF.texto("IA_EJECUTABLE", "claude", entorno), entorno.get("IA_MODELO") or None)
-    recordar = (entorno.get("IA_RECORDATORIOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
-    aclarar = (entorno.get("IA_ACLARACIONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
-    gastos = (entorno.get("IA_GASTOS") or "si").strip().lower() not in ("no", "0", "false", "apagado")
-    botones = (entorno.get("IA_BOTONES") or "si").strip().lower() not in ("no", "0", "false", "apagado")
+    rapido = ClaudeCLI(CF.texto("IA_EJECUTABLE", "claude", entorno), entorno.get("IA_MODELO_RAPIDO") or entorno.get("IA_MODELO") or None, tiempo_max=120)
+    aclarar, gastos = (_si(entorno, k) for k in ("IA_ACLARACIONES", "IA_GASTOS"))
+    recordar = recordatorios_activos(entorno)
+    botones = _si(entorno, "IA_BOTONES")
+    clasificar = _si(entorno, "IA_CLASIFICAR_IMAGENES")
     rapidos = [x.strip() for x in (entorno.get("GASTO_RAPIDOS") or "").split(";") if x.strip()] or None
-    espera = float(entorno.get("IA_ESPERA_SEG") or 20)
+    espera = float(entorno.get("IA_ESPERA_SEG") or 60)                         # un minuto desde que llegó la última imagen del reporte
+    AC.QUIETUD_SEG = float(entorno.get("IA_ACLARACION_QUIETUD_SEG") or 20)     # el autor terminó de contestar una aclaración si pasan tantos segundos sin mensajes
+    GA.QUIETUD_SEG = float(entorno.get("GASTO_QUIETUD_SEG") or 0)              # las preguntas de gastos salen sin esperar
     motor_voz = None
-    if (entorno.get("IA_VOZ") or "si").strip().lower() not in ("no", "0", "false", "apagado"):
-        if VZ.Whisper.instalado():
-            motor_voz = VZ.Whisper(entorno.get("IA_VOZ_MODELO") or "small", os.path.join(db_dir, "lector_ia", "whisper"), entorno.get("IA_VOZ_IDIOMA") or "es")
+    if _si(entorno, "IA_VOZ"):
+        problema_voz = VZ.Whisper.problema()
+        if problema_voz is None:
+            motor_voz = VZ.Whisper(entorno.get("IA_VOZ_MODELO") or "base", os.path.join(db_dir, "lector_ia", "whisper"), entorno.get("IA_VOZ_IDIOMA") or "es")
             motor_voz.precalentar(log)
         else:
-            log("AVISO: Whisper no está instalado en esta imagen; las notas de voz no se transcriben (se ignoran).")
-    vivo = Vivo(al, chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones", recordar=recordar, aclarar=aclarar, gastos=gastos,
-                espera_seg=espera, botones=botones, gasto_rapidos=rapidos, voz=motor_voz)
-    intervalo = float(entorno.get("IA_INTERVALO_SEG") or 5)
+            log(f"AVISO: Whisper no se puede usar en esta imagen ({problema_voz}); las notas de voz no se transcriben (se ignoran).")
+
+    def crear():
+        """Un lector con su propia conexión a la base (SQLite no comparte conexiones entre hilos); todos ven lo mismo."""
+        return Vivo(AL.Almacen(carpeta, fotos_dir), chats, reglas, ejecutor, cache, modo, api, alias_alertas=entorno.get("TG_ALERTAS_ALIAS") or "operaciones",
+                    recordar=recordar, aclarar=aclarar, gastos=gastos, espera_seg=espera, botones=botones, gasto_rapidos=rapidos, voz=motor_voz,
+                    clasificador=rapido if clasificar else None)
+    vivo = crear()
+    intervalo = float(entorno.get("IA_INTERVALO_SEG") or 3)
+    pausa = float(entorno.get("IA_RAPIDO_SEG") or 0.4)
     monitor.iniciar(entorno, lambda: salud(entorno), log, parar=parar)
     log(f"Lectura en vivo: modo {modo.upper()}" + (" (no se toca el tablero; lo que registraría queda en lector_ia/sombra.jsonl)" if modo == "sombra" else f" -> {api.url}")
-        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte se lee cuando pasan {espera:g} s sin mensajes nuevos (los mensajes se agrupan si llegan con menos de {reglas.ventana_seg / 60:g} min entre sí). Botones en las preguntas de gastos: {'sí' if botones else 'no'}. Notas de voz: {'sí (' + motor_voz.modelo + ')' if motor_voz else 'no'}.")
-    while not parar():
+        + f". Chats: {', '.join(c['alias'] for c in chats.values()) or 'ninguno'}. Recordatorios del cierre que falta: {'sí' if recordar else 'no'}. Preguntas al autor cuando un cierre quedaría en rojo: {'sí' if aclarar else 'no'}. Gastos con el bot: {'sí' if gastos else 'no'}. Un reporte de cierre se lee cuando pasan {espera:g} s desde que llegó su última imagen (los mensajes se agrupan si llegan con menos de {reglas.ventana_seg / 60:g} min entre sí). Cada imagen del chat de cierres se clasifica al llegar: {'sí' if clasificar else 'no'}. Botones en las preguntas de gastos: {'sí' if botones else 'no'}. Notas de voz: {'sí (' + motor_voz.modelo + ')' if motor_voz else 'no'}.")
+    if gastos:                                                                  # preguntas y respuestas de gastos: su propio hilo, su propia conexión
+        v_gastos = crear()
+        v_gastos.gastos.pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="gasto-claude")
+        _hilo("gastos", lambda: v_gastos.ciclo_gastos(), pausa, parar)
+    if motor_voz:                                                               # Whisper tarda: nunca detiene a los demás
+        v_voz = crear()
+        _hilo("voz", lambda: v_voz.ciclo_voz(), pausa, parar)
+    if clasificar:
+        v_img = crear()
+        _hilo("imagenes", lambda: v_img.ciclo_imagenes() or False, pausa, parar)
+    while not parar():                                                          # el hilo principal: cierres, aclaraciones, recordatorios
         try:
-            vivo.ciclo()
+            vivo.ciclo_cierres()
         except Exception as e:
             log(f"ERROR en el ciclo de lectura: {type(e).__name__}: {e}")
         time.sleep(intervalo)

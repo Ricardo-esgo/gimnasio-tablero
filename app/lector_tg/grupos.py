@@ -8,13 +8,16 @@ Turno (solo M o V), por niveles; el primero que se pueda definir manda:
   1. (QA y producción) el NOMBRE escrito arriba de la libreta, junto al fondo («Jeremy 600» = M, «Rodolfo 600» = V; con dos nombres, el de arriba).
      Se aplica a cada cierre con su propia libreta (`Reglas.turno_libreta`, la usa lector_ia/proceso.py); las reglas siguientes son su respaldo:
   2. QA          marca J -> M, marca R -> V; si no hay marca: persona (nombre parecido a Jeremy o Rodolfo); si no, 3.
-     Producción  la persona que lo manda (TG_TURNOS_PERSONAL; tolera «Jeremy Ruiz», «jeremmy»); si no, 3.
+     Producción  la persona que lo manda (su turno está en la tabla de usuarios del tablero, pantalla Datos > Nómina; tolera «Jeremy Ruiz»,
+                 «jeremmy»); si no, 3.
   3. QA          minutos 40 a 50 de la hora de llegada = V, el resto M.
      Producción  21:30 a 23:30 = V, cualquier otro horario M.
 """
 import datetime
 import difflib
 import re
+import sqlite3
+import time
 import unicodedata
 
 from . import turnos as TU
@@ -61,8 +64,28 @@ def leer_personal(texto):
     for parte in filter(None, (p.strip() for p in (texto or "").split(";"))):
         nombre, _, turno = parte.partition("=")
         if not nombre.strip() or turno.strip().upper() not in ("M", "V"):
-            raise ValueError(f"TG_TURNOS_PERSONAL: no entiendo «{parte}» (usa Nombre=M;Otro=V)")
+            raise ValueError(f"TG_TURNOS_PERSONAL (opcional): no entiendo «{parte}» (usa Nombre=M;Otro=V)")
         personal[_norm(nombre)] = turno.strip().upper()
+    return personal
+
+
+def personal_desde_db(ruta_db):
+    """Turno de cada persona según la tabla de usuarios del tablero (activos con turno M o V): {nombre normalizado: turno}. Cada persona entra con su
+    usuario y con su nombre en Telegram. Vacío si la base no existe todavía o no tiene esas columnas (versión anterior)."""
+    personal = {}
+    try:
+        con = sqlite3.connect(f"file:{ruta_db}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return personal
+    try:
+        for usuario, telegram, turno in con.execute('SELECT "user", nombre_telegram, turno FROM usuarios WHERE activo=1 AND turno IN (\'M\', \'V\')'):
+            for nombre in (usuario, telegram):
+                if nombre and _norm(nombre):
+                    personal[_norm(nombre)] = turno
+    except sqlite3.Error:
+        pass
+    finally:
+        con.close()
     return personal
 
 
@@ -79,8 +102,23 @@ def turno_por_nombre(texto, personal):
 
 
 class Reglas:
-    def __init__(self, zona, qa=False, personal=None, ventana_seg=VENTANA_SEG):
-        self.zona, self.qa, self.personal, self.ventana_seg = zona, qa, personal or {}, ventana_seg
+    def __init__(self, zona, qa=False, personal=None, ventana_seg=VENTANA_SEG, ruta_db=None, refrescar_seg=30):
+        """`personal` = turnos fijos {nombre: turno} (opcional); `ruta_db` = la base del tablero, de donde salen (y se vuelven a leer cada
+        `refrescar_seg` segundos) los turnos de la tabla de usuarios; lo que dice la tabla manda sobre `personal`."""
+        self.zona, self.qa, self.ventana_seg = zona, qa, ventana_seg
+        self._fijo, self._ruta_db, self._refrescar, self._leido = dict(personal or {}), ruta_db, refrescar_seg, None
+        self._personal = dict(self._fijo)
+
+    @property
+    def personal(self):
+        """El mismo diccionario siempre (quien lo guarde ve los cambios); se actualiza solo si cambió la tabla de usuarios."""
+        if self._ruta_db and (self._leido is None or time.monotonic() - self._leido > self._refrescar):
+            self._leido = time.monotonic()
+            nuevo = dict(self._fijo)
+            nuevo.update(personal_desde_db(self._ruta_db))
+            self._personal.clear()
+            self._personal.update(nuevo)
+        return self._personal
 
     def turno_de_persona(self, m):
         """Turno fijo de quien mandó el mensaje, por nombre, nombre de pila, @usuario o id de Telegram. None si no está en la lista."""
@@ -91,7 +129,7 @@ class Reglas:
         return turno_por_nombre(f"{m['usuario'] or ''} {m['username'] or ''}", {k: v for k, v in self.personal.items() if not k.isdigit()})
 
     def turno_libreta(self, nombre):
-        """Regla principal: el nombre escrito arriba de la libreta (Jeremy = M, Rodolfo = V, según TG_TURNOS_PERSONAL)."""
+        """Regla principal: el nombre escrito arriba de la libreta (Jeremy = M, Rodolfo = V, según la tabla de usuarios)."""
         return turno_por_nombre(nombre, {k: v for k, v in self.personal.items() if not k.isdigit()}) if nombre else None
 
     def turno(self, grupo):

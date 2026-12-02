@@ -34,7 +34,7 @@ def construir(ruta_db, incluir_usuarios=True, reloj=None):
         tablas = [r[0] for r in con.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
         # primero las tablas de datos en un orden natural; el resto, alfabético
-        orden = ["ingresos", "egresos", "metas", "usuarios"]
+        orden = ["ingresos", "egresos", "metas", "usuarios", "gastos_recurrentes"]
         tablas = [t for t in orden if t in tablas] + [t for t in tablas if t not in orden]
         negrita = Font(bold=True)
         for t in tablas:

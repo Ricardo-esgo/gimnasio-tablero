@@ -27,7 +27,13 @@
     claro: ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'],
     oscuro: ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263'],
   };
-  const oscuro = () => window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  /* El tema lo fija el ambiente (producción = oscuro, QA = claro); sin ambiente conocido, el del sistema. */
+  const oscuro = () => {
+    const raiz = document.querySelector('.fg');
+    if (raiz && raiz.classList.contains('amb-prod')) return true;
+    if (raiz && raiz.classList.contains('amb-qa')) return false;
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  };
 
   function resolver(id) {
     if (memo.has(id)) return memo.get(id);

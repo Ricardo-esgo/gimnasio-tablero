@@ -287,7 +287,12 @@ dash.onData(() => {
   $('res-cap-final').hidden = !(r && r.resultado !== null && !r.provisional);
   $('res-cap-sin').hidden = !(r && r.resultado === null);
   const m = dash.data('metas');
-  $('metas-vacio').hidden = !(m.status === 'ok' && !m.data.some((r) => r.id !== 'estandar' && (r.ingresos !== null || r.socios !== null)));
+  $('metas-vacio').hidden = !(m.status === 'ok' && !m.data.some((r) => r.id !== 'estandar'));
+  const std = m.status === 'ok' ? m.data.find((r) => r.id === 'estandar') : null;
+  if (m.status === 'ok') {
+    if (document.activeElement !== $('s-ing')) $('s-ing').value = std && +std.ingresos > 0 ? std.ingresos : 30000;
+    if (document.activeElement !== $('s-soc')) $('s-soc').value = std && std.socios !== null && std.socios !== undefined ? std.socios : '';
+  }
 });
 
 /* ---------- Gráficas ---------- */
@@ -560,36 +565,118 @@ dash.draw('tbodyEstado', (tb) => {
   });
 });
 
+let pendiente = null;
 dash.draw('tbodyMetas', (tb) => {
   const g = dash.data('metas');
   tb.replaceChildren();
   if (g.status !== 'ok') return;
-  const rows = g.data.filter((r) => r.id !== 'estandar' && (r.ingresos !== null || r.socios !== null)).sort((a, b) => (a.id < b.id ? 1 : -1));
+  const rows = g.data.filter((r) => r.id !== 'estandar').sort((a, b) => (a.id < b.id ? 1 : -1));
   const val = (v, f) => (v === null || v === undefined || v === '' ? '—' : f(+v));
   rows.forEach((r) => {
     const tr = document.createElement('tr');
     tr.dataset.key = encodeURIComponent(r.id);
-    [nombreMes(r.id), val(r.ingresos, (v) => mxn.format(v)), val(r.socios, (v) => String(v))].forEach((t, i) => {
+    const celdas = [nombreMes(r.id), val(r.ingresos, (v) => mxn.format(v)), val(r.socios, (v) => String(v))];
+    celdas.forEach((t, i) => {
       const td = document.createElement('td');
       if (i > 0) td.className = 'num';
       td.textContent = t;
       tr.appendChild(td);
     });
+    const act = document.createElement('td');
+    const box = document.createElement('div');
+    box.className = 'fg-rowbtns';
+    const btn = (txt, cls, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'fg-btn fg-btn--sm ' + cls;
+      b.textContent = txt;
+      b.addEventListener('click', fn);
+      box.appendChild(b);
+    };
+    if (pendiente === r.id) {
+      const q = document.createElement('span');
+      q.className = 'fg-mut';
+      q.textContent = '¿Eliminar?';
+      box.appendChild(q);
+      btn('Sí, eliminar', 'fg-btn--bad', () => { pendiente = null; borrar(r.id); });
+      btn('No', '', () => { pendiente = null; dash.draw('tbodyMetas'); });
+    } else {
+      btn('Editar', '', () => {
+        $('f-mes').value = r.id;
+        $('f-ing').value = r.ingresos === null || r.ingresos === undefined ? '' : r.ingresos;
+        $('f-soc').value = r.socios === null || r.socios === undefined ? '' : r.socios;
+        $('f-ing').focus();
+      });
+      btn('Eliminar', 'fg-btn--bad', () => { pendiente = r.id; dash.draw('tbodyMetas'); });
+    }
+    act.appendChild(box);
+    tr.appendChild(act);
     tb.appendChild(tr);
   });
 });
 
-const metaStd = () => {
-  const g = dash.data('metas');
-  return g.status === 'ok' ? g.data.find((r) => r.id === 'estandar') || null : null;
+/* ---------- Metas: guardar y eliminar ---------- */
+/* Las cambia solo el administrador (Datos > Metas); el servidor lo vuelve a comprobar. */
+
+let msgTimer = null;
+const MSG_ERR_BASE = $('msg-err').textContent;
+const showMsg = (id, texto) => {
+  if (id === 'msg-err') $(id).textContent = texto || MSG_ERR_BASE;
+  ['msg-ok', 'msg-del', 'msg-err', 'msg-inv'].forEach((m) => { $(m).hidden = m !== id; });
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => { $(id).hidden = true; }, 6000);
 };
-dash.draw('std_ing', (el) => {
-  const std = metaStd();
-  el.textContent = mxn.format(std && +std.ingresos > 0 ? +std.ingresos : 30000);
+const leer = (v) => (String(v).trim() === '' ? null : Number(v));
+const valido = (v) => v === null || (Number.isFinite(v) && v >= 0);
+
+/* PUT (guardar) o DELETE (eliminar) de la meta de un periodo ('estandar' o AAAA-MM). Al terminar se vuelven a leer los datos. */
+async function escribir(metodo, id, datos) {
+  try {
+    const r = await fetch('/api/admin/metas/' + encodeURIComponent(id), {
+      method: metodo, credentials: 'same-origin', cache: 'no-store',
+      headers: datos ? { 'Content-Type': 'application/json' } : {}, body: datos ? JSON.stringify({ datos }) : undefined,
+    });
+    if (r.status === 401) { window.dispatchEvent(new Event('dash:sesion-vencida')); return false; }
+    if (!r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch (e) { /* sin cuerpo */ }
+      showMsg('msg-err', j.error);
+      return false;
+    }
+    await dash.refresh();
+    return true;
+  } catch (e) {
+    showMsg('msg-err');
+    return false;
+  }
+}
+async function borrar(id) {
+  if (await escribir('DELETE', id)) showMsg('msg-del');
+}
+
+$('formMeta').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const mes = $('f-mes').value;
+  const ing = leer($('f-ing').value);
+  const soc = leer($('f-soc').value);
+  if (!/^\d{4}-\d{2}$/.test(mes) || (ing === null && soc === null) || !valido(ing) || !valido(soc)) { showMsg('msg-inv'); return; }
+  if (await escribir('PUT', mes, { meta_ingresos: ing, meta_socios: soc })) {
+    showMsg('msg-ok');
+    $('f-ing').value = '';
+    $('f-soc').value = '';
+  }
 });
-dash.draw('std_soc', (el) => {
-  const std = metaStd();
-  el.textContent = std && std.socios !== null && std.socios !== undefined ? String(std.socios) : 'Sin meta';
+$('btnLimpiar').addEventListener('click', () => {
+  $('f-mes').value = '';
+  $('f-ing').value = '';
+  $('f-soc').value = '';
+});
+$('formStd').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const ing = leer($('s-ing').value);
+  const soc = leer($('s-soc').value);
+  if (ing === null || ing <= 0 || !valido(soc)) { showMsg('msg-inv'); return; }
+  if (await escribir('PUT', 'estandar', { meta_ingresos: ing, meta_socios: soc })) showMsg('msg-ok');
 });
 
 /* ---------- Check "Incluir gastos de expansión" ---------- */
@@ -618,21 +705,278 @@ dash.draw('exp_nota_anio', (el) => {
 /* Para sumar un gráfico: una <option> en #selVista, y una sección .fg-view con id "vista-<valor>" en el HTML. Cada sección trae dentro todo lo suyo: semáforo, gráfica, detalle y su "Cómo se calculan las cifras". */
 $('selVista').addEventListener('change', () => dash.setParams({ vista: $('selVista').value }));
 
+/* ---------- Meta del mes ---------- */
+/* Tablero para todos los perfiles (invitado, user y admin): solo porcentajes, sin montos ni el valor de la meta, y sin navegación por meses.
+   Muestra el mes en curso a partir del primer lunes del mes; antes de ese lunes (incluido el primer domingo) sigue mostrando el mes anterior.
+   Mientras el mes no esté cerrado, los colores van semitransparentes y con contorno punteado; ya cerrado, sólidos. */
+
+const porDia0 = (r) => +r.total;
+const pad2 = (n) => String(n).padStart(2, '0');
+const hoyMM = () => new Date();
+const primerLunes = (y, m0) => { const d = new Date(y, m0, 1); return new Date(y, m0, 1 + ((8 - d.getDay()) % 7)); };
+const mesDeMeta = (hoy) => {
+  const ref = hoy < primerLunes(hoy.getFullYear(), hoy.getMonth()) ? new Date(hoy.getFullYear(), hoy.getMonth() - 1, 1) : new Date(hoy.getFullYear(), hoy.getMonth(), 1);
+  return ref.getFullYear() + '-' + pad2(ref.getMonth() + 1);
+};
+/* Cerrado = tiene Nómina y Renta (estado «completo»), todos sus cierres de caja están revisados y el mes ya terminó. */
+const mesCerrado = (egresos, mes, hoy) => {
+  const eg = egresos.filter((r) => r.mes === mes);
+  const estado = eg.length ? eg[0].estado : 'sin captura';
+  const sinRevisar = eg.length ? +eg[0].cierres_sin_revisar || 0 : 0;
+  return estado === 'completo' && sinRevisar === 0 && mes < hoy.getFullYear() + '-' + pad2(hoy.getMonth() + 1);
+};
+
+dash.calc('mm_mes', {
+  title: 'Mes de la Meta del mes',
+  description: 'El mes que muestra el tablero Meta del mes: el mes en curso desde su primer lunes; antes de ese lunes, el mes anterior.',
+  inputs: ['meses_disponibles'],
+  fn: () => { const hoy = hoyMM(); return [{ mes: mesDeMeta(hoy), hoy: hoy.getFullYear() + '-' + pad2(hoy.getMonth() + 1) + '-' + pad2(hoy.getDate()) }]; },
+});
+
+dash.calc('mm_acumulado', {
+  title: 'Avance acumulado del mes, en porcentaje de la meta',
+  description: 'Ingresos acumulados de cada día ÷ meta del mes, junto al ritmo esperado (día ÷ días del mes). Solo porcentajes. Lleva si el mes ya está cerrado.',
+  inputs: ['ingresos_diarios', 'metas', 'egresos_mensual', 'mm_mes'],
+  fn: (diarios, metas, egresos, mm) => {
+    if (!mm.length) return [];
+    const mes = mm[0].mes;
+    const [y, m] = mes.split('-').map(Number);
+    const dias = new Date(y, m, 0).getDate();
+    const pos = (v) => (v !== null && v !== undefined && v !== '' && +v > 0 ? +v : null);
+    const delMes = metas.find((r) => r.id === mes);
+    const std = metas.find((r) => r.id === 'estandar');
+    const meta = pos(delMes && delMes.ingresos) || pos(std && std.ingresos) || 30000;
+    const porDia = new Map(diarios.filter((r) => String(r.fecha).slice(0, 7) === mes).map((r) => [+String(r.fecha).slice(8, 10), (porDia0(r))]));
+    const ultimo = d3.max([...porDia.keys()]) || 0;
+    const [hy, hm, hd] = mm[0].hoy.split('-').map(Number);
+    const cerrado = mesCerrado(egresos, mes, new Date(hy, hm - 1, hd));
+    let acum = 0;
+    const out = [];
+    for (let d = 1; d <= dias; d++) {
+      acum += porDia.get(d) || 0;
+      out.push({ mes, dia: d, dias, acum_pct: d <= ultimo ? acum / meta : null, ritmo_pct: d / dias, ultimo, cerrado, en_curso: mes === mm[0].hoy.slice(0, 7) });
+    }
+    return out;
+  },
+});
+dash.calc('mm_turnos', {
+  title: 'Aporte de cada turno a las ventas acumuladas',
+  description: 'Porcentaje de las ventas acumuladas del mes que puso cada turno: matutino, vespertino y, si el mes los trae, otros turnos (cierres especiales). Solo porcentajes.',
+  inputs: ['ventas_mes', 'egresos_mensual', 'mm_mes'],
+  fn: (ventas, egresos, mm) => {
+    if (!mm.length) return [];
+    const mes = mm[0].mes;
+    const filas = ventas.filter((r) => String(r.mes) === mes);
+    const importe = (rs) => d3.sum(rs, (r) => (+r.efectivo || 0) + (+r.electronico || 0));
+    const grupos = [
+      { clave: 'M', nombre: 'Turno matutino', idx: 0, monto: importe(filas.filter((r) => codigoTurno(r) === 'M')) },
+      { clave: 'V', nombre: 'Turno vespertino', idx: 1, monto: importe(filas.filter((r) => codigoTurno(r) === 'V')) },
+    ];
+    const otras = filas.filter((r) => !esTurnoBase(r));
+    if (otras.length) grupos.push({ clave: 'otros', nombre: 'Otros turnos', idx: 2, monto: importe(otras) });
+    const total = d3.sum(grupos, (g) => g.monto);
+    if (total <= 0) return [];
+    const [hy, hm, hd] = mm[0].hoy.split('-').map(Number);
+    const cerrado = mesCerrado(egresos, mes, new Date(hy, hm - 1, hd));
+    return grupos.map((g) => ({ mes, clave: g.clave, nombre: g.nombre, idx: g.idx, pct: g.monto / total, cerrado }));
+  },
+});
+
+const mmFilas = () => { const g = dash.data('mm_acumulado'); return g.status === 'ok' ? g.data : null; };
+const mmUltimo = (rows) => { const r = rows.filter((x) => x.acum_pct !== null && x.acum_pct !== undefined); return r.length ? r[r.length - 1] : null; };
+
+dash.draw('mm_pill', (el) => {
+  const rows = mmFilas();
+  const r = rows && rows[0];
+  el.className = 'fg-pill' + (r && r.cerrado ? ' fg-pill--verde' : '');
+  const [icon, label] = !r ? ['–', 'Cargando'] : r.cerrado ? ['✓', 'Mes cerrado'] : r.en_curso ? ['◔', 'Mes en curso'] : ['◔', 'Cierre pendiente de revisión'];
+  const ic = document.createElement('span');
+  ic.className = 'ic';
+  ic.setAttribute('aria-hidden', 'true');
+  ic.textContent = icon;
+  const tx = document.createElement('span');
+  tx.textContent = label;
+  el.replaceChildren(ic, tx);
+});
+dash.draw('mm_pct', (el) => {
+  const rows = mmFilas();
+  const u = rows ? mmUltimo(rows) : null;
+  el.textContent = u ? d3.format('.1%')(u.acum_pct) : '—';
+});
+dash.draw('mm_nombre', (el) => {
+  const rows = mmFilas();
+  el.textContent = rows && rows[0] ? nombreMes(rows[0].mes) : '—';
+});
+
+/* Muestra del estado: abierto = semitransparente y punteado; cerrado = sólido. */
+const MM_RELLENO = (cerrado) => (cerrado ? 0.9 : 0.22);
+const swMes = (col, cerrado) => {
+  const sw = document.createElement('i');
+  sw.className = 'fg-sw' + (cerrado ? '' : ' fg-sw--abierto');
+  sw.style.background = cerrado ? col : 'color-mix(in srgb, ' + col + ' 22%, transparent)';
+  sw.style.color = col;
+  return sw;
+};
+
+dash.draw('chartMeta', (el) => {
+  const g = dash.data('mm_acumulado');
+  el.classList.toggle('dash-skeleton', g.status === 'loading');
+  if (g.status === 'loading') return;
+  el.replaceChildren();
+  if (g.status === 'error') { el.appendChild(note('No se pudo cargar la gráfica de la meta del mes.')); return; }
+  if (g.status !== 'ok') return;
+  const rows = g.data;
+  if (!rows.length) { el.appendChild(note('No hay datos para mostrar.')); return; }
+  const cerrado = rows[0].cerrado;
+  const col = dash.colors[0];
+  const real = rows.filter((r) => r.acum_pct !== null && r.acum_pct !== undefined).map((r) => ({ dia: +r.dia, v: +r.acum_pct }));
+  const ritmo = rows.map((r) => ({ dia: +r.dia, v: +r.ritmo_pct }));
+  const dias = rows.length;
+
+  const W = Math.max(280, el.clientWidth);
+  const H = W < 480 ? 240 : 300;
+  const M = { l: 52, r: 16, t: 24, b: 28 };
+  const ymax = Math.max(1, d3.max(real, (d) => d.v) || 0) * 1.08;
+  const x = d3.scaleLinear().domain([1, Math.max(2, dias)]).range([M.l, W - M.r]);
+  const y = d3.scaleLinear().domain([0, ymax]).nice().range([H - M.b, M.t]);
+
+  const wrap = document.createElement('div');
+  wrap.style.position = 'relative';
+  el.appendChild(wrap);
+  const svg = svgEl(wrap, 'svg', { viewBox: `0 0 ${W} ${H}`, class: 'fg-svg', role: 'img' });
+  const ult = real[real.length - 1];
+  svg.setAttribute('aria-label', 'Avance acumulado del mes' + (ult ? ': ' + d3.format('.1%')(ult.v) + ' de la meta al día ' + ult.dia : '') + ', contra el ritmo esperado' + (cerrado ? '. Mes cerrado.' : '. Mes sin cerrar.'));
+
+  const gy = svgEl(svg, 'g', { transform: `translate(${M.l},0)` });
+  d3.select(gy).call(d3.axisLeft(y).ticks(6).tickFormat(d3.format('.0%')).tickSize(-(W - M.l - M.r)));
+  const paso = W < 480 ? 10 : 5;
+  const gx = svgEl(svg, 'g', { transform: `translate(0,${H - M.b})` });
+  d3.select(gx).call(d3.axisBottom(x).tickValues(d3.range(1, dias + 1).filter((d) => d === 1 || d % paso === 0)).tickFormat(d3.format('d')).tickSize(4));
+  svgEl(svg, 'line', { x1: M.l, x2: W - M.r, y1: H - M.b, y2: H - M.b, stroke: 'var(--cds-chart-axis)' });
+  /* Línea de la meta (100 %). */
+  svgEl(svg, 'line', { x1: M.l, x2: W - M.r, y1: y(1), y2: y(1), stroke: 'var(--color-fg-muted)', 'stroke-width': 1, 'stroke-dasharray': '2 3' });
+  const tm = svgEl(svg, 'text', { x: M.l + 6, y: y(1) - 6, class: 'sub halo' });
+  tm.textContent = 'Meta 100 %';
+
+  if (real.length) {
+    const area = d3.area().x((d) => x(d.dia)).y0(y(0)).y1((d) => y(d.v));
+    svgEl(svg, 'path', { d: area(real), style: 'fill:' + col + ';fill-opacity:' + MM_RELLENO(cerrado) + ';stroke:none' });
+  }
+  const line = d3.line().x((d) => x(d.dia)).y((d) => y(d.v));
+  svgEl(svg, 'path', { d: line(ritmo), fill: 'none', stroke: 'var(--color-fg-muted)', 'stroke-width': 1.5, 'stroke-dasharray': '5 4' });
+  if (real.length) {
+    svgEl(svg, 'path', {
+      d: line(real), fill: 'none', 'stroke-width': cerrado ? 3 : 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+      'stroke-dasharray': cerrado ? 'none' : '0.1 6', style: 'stroke:' + col,
+    });
+    svgEl(svg, 'circle', { cx: x(ult.dia), cy: y(ult.v), r: 5, 'stroke-width': 2, style: 'fill:' + col + ';stroke:var(--color-panel);fill-opacity:' + (cerrado ? 1 : 0.6) });
+    const anchorEnd = x(ult.dia) > W * 0.6;
+    const tv = svgEl(svg, 'text', { x: x(ult.dia) + (anchorEnd ? -9 : 9), y: y(ult.v) - 11, 'text-anchor': anchorEnd ? 'end' : 'start', class: 'val halo' });
+    tv.textContent = d3.format('.1%')(ult.v);
+  }
+
+  const cross = svgEl(svg, 'line', { y1: M.t, y2: H - M.b, stroke: 'var(--cds-chart-axis)', visibility: 'hidden' });
+  const dot = svgEl(svg, 'circle', { r: 4, visibility: 'hidden', 'stroke-width': 2, style: 'fill:' + col + ';stroke:var(--color-panel)' });
+  const tip = makeTip(wrap);
+  const hit = svgEl(svg, 'rect', { x: M.l, y: M.t, width: W - M.l - M.r, height: H - M.t - M.b, fill: 'transparent' });
+  const move = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    const d = Math.max(1, Math.min(dias, Math.round(x.invert(px))));
+    const rr = rows[d - 1];
+    cross.setAttribute('x1', x(d)); cross.setAttribute('x2', x(d)); cross.setAttribute('visibility', 'visible');
+    const tiene = rr.acum_pct !== null && rr.acum_pct !== undefined;
+    if (tiene) { dot.setAttribute('cx', x(d)); dot.setAttribute('cy', y(+rr.acum_pct)); dot.setAttribute('visibility', 'visible'); }
+    else dot.setAttribute('visibility', 'hidden');
+    tip.show(ev, ['Día ' + d, 'Acumulado: ' + (tiene ? d3.format('.1%')(+rr.acum_pct) + ' de la meta' : 'sin cierre todavía'), 'Ritmo esperado: ' + d3.format('.1%')(+rr.ritmo_pct)]);
+  };
+  hit.addEventListener('pointermove', move);
+  hit.addEventListener('pointerdown', move);
+  hit.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); tip.hide(); });
+
+  const lg = document.createElement('div');
+  lg.className = 'fg-legend';
+  legendItem(lg, swMes(col, cerrado), cerrado ? 'Ingresos acumulados (mes cerrado)' : 'Ingresos acumulados (mes sin cerrar: aún puede cambiar)');
+  const s2 = document.createElement('i');
+  s2.className = 'fg-swline fg-swline--dash';
+  s2.style.borderTopColor = 'var(--color-fg-muted)';
+  legendItem(lg, s2, 'Ritmo esperado');
+  wrap.appendChild(lg);
+});
+
+dash.draw('chartTurnos', (el) => {
+  const g = dash.data('mm_turnos');
+  el.classList.toggle('dash-skeleton', g.status === 'loading');
+  if (g.status === 'loading') return;
+  el.replaceChildren();
+  if (g.status === 'error') { el.appendChild(note('No se pudo cargar el aporte por turno.')); return; }
+  if (g.status !== 'ok') return;
+  const rows = g.data;
+  if (!rows.length) { el.appendChild(note('Este mes no tiene ventas registradas.')); return; }
+  const cerrado = rows[0].cerrado;
+  const W = Math.max(280, el.clientWidth);
+  const M = { l: 2, r: 2, t: 2, b: 2 };
+  const bh = 64;
+  const H = M.t + bh + M.b;
+  const x = d3.scaleLinear().domain([0, 1]).range([M.l, W - M.r]);
+
+  const wrap = document.createElement('div');
+  wrap.style.position = 'relative';
+  el.appendChild(wrap);
+  const svg = svgEl(wrap, 'svg', { viewBox: `0 0 ${W} ${H}`, class: 'fg-svg', role: 'img' });
+  svg.setAttribute('aria-label', 'Aporte de cada turno a las ventas acumuladas: ' + rows.map((r) => r.nombre + ' ' + d3.format('.1%')(r.pct)).join(', '));
+  const tip = makeTip(wrap);
+  let acc = 0;
+  rows.forEach((r) => {
+    const a = x(acc), z = x(acc + r.pct);
+    acc += r.pct;
+    if (r.pct <= 0) return;
+    const col = dash.colors[r.idx % dash.colors.length];
+    const rect = svgEl(svg, 'rect', {
+      x: a + 1, y: M.t, width: Math.max(2, z - a - 2), height: bh, rx: 3,
+      style: 'fill:' + col + ';fill-opacity:' + MM_RELLENO(cerrado) + ';stroke:' + col + ';stroke-width:' + (cerrado ? 0 : 1.75) + ';stroke-dasharray:' + (cerrado ? 'none' : '2 3'),
+    });
+    const lines = [r.nombre, d3.format('.1%')(r.pct) + ' de las ventas acumuladas'];
+    rect.addEventListener('pointermove', (ev) => tip.show(ev, lines));
+    rect.addEventListener('pointerleave', () => tip.hide());
+    /* Etiqueta dentro del segmento: el turno y su porcentaje; si el segmento es angosto, solo el porcentaje (el detalle sale al pasar el cursor). */
+    const ancho = z - a;
+    const corto = r.nombre.replace(/^Turno /, '');
+    if (ancho > 84) {
+      const t1 = svgEl(svg, 'text', { x: (a + z) / 2, y: M.t + bh / 2 - 11, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'lbl', 'pointer-events': 'none' });
+      t1.textContent = corto;
+      const t2 = svgEl(svg, 'text', { x: (a + z) / 2, y: M.t + bh / 2 + 11, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'val halo', 'pointer-events': 'none' });
+      t2.textContent = d3.format('.1%')(r.pct);
+    } else if (ancho > 40) {
+      const t = svgEl(svg, 'text', { x: (a + z) / 2, y: M.t + bh / 2, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'val halo', 'pointer-events': 'none' });
+      t.textContent = d3.format('.0%')(r.pct);
+    }
+  });
+});
+
 /* ---------- Pestañas ---------- */
 
-const TABS = ['resumen', 'metas', 'revision', 'usuarios'];
-const SOLO_ADMIN = ['revision', 'usuarios'];
-let perfil = null;
-const permitida = (n) => !SOLO_ADMIN.includes(n) || perfil === 'admin';
-
-const mostrarTab = (nombre) => {
-  if (!permitida(nombre)) nombre = 'resumen';
+/* Qué ve cada perfil: admin todo; user, Indicadores y la meta del mes; invitado, solo la meta del mes. El servidor lo vuelve a comprobar en cada petición. */
+const TABS = ['mesmeta', 'resumen', 'datos', 'revision']; /* el primero es la pantalla de entrada */
+const PERMISOS = { admin: ['resumen', 'mesmeta', 'datos', 'revision'], user: ['resumen', 'mesmeta'], invitado: ['mesmeta'] };
+let perfilActual = null;
+const tabPermitida = (n) => TABS.includes(n) && !!perfilActual && (PERMISOS[perfilActual] || []).includes(n);
+const aplicarBotones = () => { TABS.forEach((n) => { $('btn-' + n).hidden = !tabPermitida(n); }); };
+const SUB_DATOS = ['metas', 'usuarios', 'nomina', 'recurrentes'];
+const mostrarTab = (pedida) => {
+  const nombre = tabPermitida(pedida) ? pedida : (TABS.find(tabPermitida) || 'mesmeta');
   TABS.forEach((n) => {
     $('tab-' + n).classList.toggle('is-off', n !== nombre);
     $('btn-' + n).classList.toggle('is-on', n === nombre);
     $('btn-' + n).setAttribute('aria-selected', n === nombre ? 'true' : 'false');
   });
-  if (window.Admin && (nombre === 'revision' || nombre === 'usuarios' || nombre === 'metas')) window.Admin.activar(nombre);
+  if (window.Admin && (nombre === 'revision' || nombre === 'datos')) window.Admin.activar(nombre);
+};
+/* Reafirma los permisos del perfil: botones ocultos y paneles apagados para lo que no le corresponde. Se llama al entrar y en cada actualización de datos. */
+const reforzarPermisos = () => {
+  aplicarBotones();
+  TABS.forEach((n) => { if (!tabPermitida(n)) { $('tab-' + n).classList.add('is-off'); $('btn-' + n).classList.remove('is-on'); } });
+  if (!TABS.some((n) => tabPermitida(n) && !$('tab-' + n).classList.contains('is-off'))) mostrarTab(location.hash.slice(1));
 };
 TABS.forEach((n) => {
   $('btn-' + n).addEventListener('click', () => {
@@ -640,8 +984,19 @@ TABS.forEach((n) => {
     mostrarTab(n); dash.setLink(n);
   });
 });
-const tabInicial = () => { const h = location.hash.replace('#', ''); return TABS.includes(h) && permitida(h) ? h : 'resumen'; };
-mostrarTab(tabInicial());
+const tabInicial = () => { const h = location.hash.replace('#', ''); return tabPermitida(h) ? h : (TABS.find(tabPermitida) || 'mesmeta'); };
+
+/* Combo del menú Datos: Metas (por omisión), Usuarios, Nómina o Gastos recurrentes. */
+let subDatos = 'metas';
+const mostrarDatos = (v) => {
+  subDatos = SUB_DATOS.includes(v) ? v : 'metas';
+  SUB_DATOS.forEach((n) => { $('sub-' + n).classList.toggle('is-off', n !== subDatos); });
+  if (window.Admin) window.Admin.activar('datos');
+};
+$('selDatos').addEventListener('change', () => {
+  if (window.Admin && !window.Admin.puedeSalir()) { $('selDatos').value = subDatos; return; }
+  mostrarDatos($('selDatos').value);
+});
 
 
 /* ---------- Resumen anual ---------- */
@@ -1275,6 +1630,22 @@ dash.draw('tbodyGastos', (tb) => {
   fila('is-total is-total-grupo', 'total', ['Total de gastos', mxn.format(res.total), res.total !== 0 ? '100.0%' : '—']);
 });
 
+/* ---------- Ambiente: producción (tema oscuro) o QA (tema claro, con su aviso y la versión de la imagen) ---------- */
+/* Lo dice el servidor (AMBIENTE y VERSION_IMAGEN); la página nunca lo decide por su cuenta. */
+let ambienteActual = null;
+const aplicarAmbiente = (amb) => {
+  const qa = !!(amb && amb.qa);
+  const version = qa && amb.version ? String(amb.version) : '';
+  ambienteActual = { qa, version };
+  const raiz = document.querySelector('.fg');
+  if (raiz) { raiz.classList.toggle('amb-qa', qa); raiz.classList.toggle('amb-prod', !qa); }
+  $('amb-version').hidden = !version;
+  $('amb-qa').hidden = !(qa && !version);
+  $('lbl-version').textContent = version || '—';
+  document.title = (qa ? 'QA - ' : '') + 'Tablero Financiero';
+  dash.redraw();
+};
+
 /* ---------- Acceso ---------- */
 /* El servidor comprueba usuario y contraseña contra la tabla usuarios (la contraseña se compara por su SHA-256)
    y solo entrega datos a quien tiene sesión. Aquí solo se muestra el formulario o el tablero. */
@@ -1285,14 +1656,12 @@ const mensajeLogin = (cual) => { ['bad', 'espera', 'err'].forEach((n) => { $('ms
 
 dash.draw('lblUsuario', (el) => { el.textContent = sesion || '—'; });
 
-const entrar = (nombre, perfilUsuario) => {
+const entrar = (nombre, perfilUsuario, ambiente) => {
   sesion = nombre;
-  perfil = perfilUsuario || 'user';
-  SOLO_ADMIN.forEach((n) => { $('btn-' + n).hidden = perfil !== 'admin'; });
-  $('metas-ayuda-admin').hidden = perfil !== 'admin';
-  $('metas-ayuda-user').hidden = perfil === 'admin';
-  $('metas-editor').hidden = perfil !== 'admin';
-  if (window.Admin) window.Admin.iniciar(perfil, nombre);
+  perfilActual = PERMISOS[perfilUsuario] ? perfilUsuario : 'invitado';          /* un perfil desconocido recibe lo mínimo */
+  if (ambiente) aplicarAmbiente(ambiente);
+  aplicarBotones();
+  if (window.Admin) window.Admin.iniciar(perfilActual, nombre);
   mostrarTab(tabInicial());
   mensajeLogin(null);
   $('login').hidden = true;
@@ -1303,14 +1672,22 @@ const entrar = (nombre, perfilUsuario) => {
 
 const mostrarLogin = () => {
   sesion = null;
-  perfil = null;
+  perfilActual = null;
   if (window.Admin) window.Admin.detener();
   dash.detener();
+  aplicarBotones();
+  $('selDatos').value = 'metas';
+  mostrarDatos('metas');
+  mostrarTab('mesmeta');
+  try { history.replaceState(null, '', location.pathname); } catch (e) { /* sin historial */ }
   $('l-pass').value = '';
   $('app').hidden = true;
   $('login').hidden = false;
   $('l-user').focus();
 };
+
+/* Cada actualización de datos reafirma lo que el perfil puede ver. */
+dash.onData(() => { if (sesion) reforzarPermisos(); });
 
 $('formLogin').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -1323,7 +1700,7 @@ $('formLogin').addEventListener('submit', async (ev) => {
       body: JSON.stringify({ usuario: $('l-user').value.trim(), clave: $('l-pass').value }),
     });
     $('l-pass').value = '';
-    if (resp.ok) { const c = await resp.json(); $('l-user').value = ''; entrar(c.usuario, c.perfil); }
+    if (resp.ok) { const c = await resp.json(); $('l-user').value = ''; entrar(c.usuario, c.perfil, c.ambiente); }
     else mensajeLogin(resp.status === 401 ? 'bad' : resp.status === 429 ? 'espera' : 'err');
   } catch (e) {
     mensajeLogin('err');
@@ -1339,8 +1716,12 @@ $('btnSalir').addEventListener('click', async () => {
 
 window.addEventListener('dash:sesion-vencida', mostrarLogin);
 
-/* Al abrir la página: ¿ya hay una sesión válida? */
+/* Al abrir la página: el ambiente (para que hasta el formulario de acceso lleve su tema) y si ya hay una sesión válida. */
+fetch('/api/ambiente', { credentials: 'same-origin', cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((a) => { if (!ambienteActual) aplicarAmbiente(a || { qa: false }); })
+  .catch(() => { if (!ambienteActual) aplicarAmbiente({ qa: false }); });
 fetch('/api/sesion', { credentials: 'same-origin', cache: 'no-store' })
   .then((r) => (r.ok ? r.json() : null))
-  .then((c) => { if (c && c.usuario) entrar(c.usuario, c.perfil); else $('l-user').focus(); })
+  .then((c) => { if (c && c.usuario) entrar(c.usuario, c.perfil, c.ambiente); else $('l-user').focus(); })
   .catch(() => {});

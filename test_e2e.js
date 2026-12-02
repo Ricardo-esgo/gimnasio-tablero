@@ -22,18 +22,18 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   console.log('Usuario normal (Dan)');
   await entrar('Dan', 'clave-dan');
   ok(await page.isHidden('#btn-revision'), 'Dan no ve Revisión');
-  ok(await page.isHidden('#btn-usuarios'), 'Dan no ve Usuarios');
-  ok(await page.isVisible('#btn-metas'), 'Dan ve Metas');
-  ok(await page.isHidden('#metas-editor'), 'Dan no ve el editor de metas');
+  ok(await page.isHidden('#btn-datos'), 'Dan no ve Datos');
+  ok(await page.isVisible('#btn-mesmeta') && await page.isVisible('#btn-resumen'), 'Dan ve Meta del mes e Indicadores');
+  ok(await page.isVisible('#tab-mesmeta'), 'todos aterrizan en Meta del mes');
   await page.goto(BASE + '/#revision'); await page.reload(); await page.waitForSelector('#app:not([hidden])');
-  ok(await page.isVisible('#tab-resumen'), 'Dan no puede abrir #revision por la URL');
+  ok(await page.isHidden('#tab-revision'), 'Dan no puede abrir #revision por la URL');
   const r = await page.evaluate(() => fetch('/api/admin/revision').then((x) => x.status));
   ok(r === 403, 'el servidor rechaza a Dan (403)');
   await page.click('#btnSalir');
 
   console.log('Administrador (Ricardo)');
   await entrar('Ricardo', 'clave-ricardo');
-  ok(await page.isVisible('#btn-revision') && await page.isVisible('#btn-usuarios'), 'Ricardo ve Revisión y Usuarios');
+  ok(await page.isVisible('#btn-revision') && await page.isVisible('#btn-datos'), 'Ricardo ve Datos y Revisión');
   await page.screenshot({ path: FOTOS + '/1-resumen.png' });
 
   // ---- Semáforo: tres cierres cargados por la API con distinta situación
@@ -47,7 +47,7 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   await page.click('#btn-revision');
   await page.waitForSelector('#rev-tabla-datos tbody tr[data-id]');
   ok((await page.inputValue('#rev-tabla')) === 'ingresos', 'combo por omisión: ingresos');
-  ok(JSON.stringify(await page.$$eval('#rev-tabla option', (o) => o.map((x) => x.textContent))) === JSON.stringify(['Cierre de caja', 'Gasto']), 'opciones del combo: Cierre de caja y Gasto');
+  ok(JSON.stringify(await page.$$eval('#rev-tabla option', (o) => o.map((x) => x.textContent))) === JSON.stringify(['Cierre de caja', 'Gasto', 'Error tablero']), 'opciones del combo: Cierre de caja, Gasto y Error tablero');
   const mesDefecto = await page.inputValue('#rev-mes');
   ok(mesDefecto === '2026-11', 'mes por omisión: el último (' + mesDefecto + ')');
   ok((await page.locator('#rev-tabla-datos tbody tr[data-id].is-locked').count()) > 0, 'filas revisadas bloqueadas');
@@ -221,7 +221,7 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
 
   // intentar salir con cambios sin guardar
   await page.locator(`tr[data-id="${nuevoId}"] input[data-k=mem_efectivo]`).fill('301');
-  await page.click('#btn-usuarios');
+  await page.click('#btn-datos');
   ok(await page.isVisible('#tab-revision'), 'no deja salir con cambios sin guardar');
   ok((await page.locator('#adm-revision .fg-msg--bad').first().innerText()).includes('sin guardar'), 'avisa que hay cambios sin guardar');
   await page.locator(`tr[data-id="${nuevoId}"] .adm-guardar`).click();
@@ -259,7 +259,8 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   await page.waitForTimeout(400);
 
   // ---- Usuarios
-  await page.click('#btn-usuarios');
+  await page.click('#btn-datos');
+  await page.selectOption('#selDatos', 'usuarios');
   await page.waitForSelector('#usr-tabla tbody tr[data-user]');
   ok(await page.locator('#usr-tabla tbody tr.is-locked').count() === 2, 'los 2 usuarios activos están bloqueados');
   ok(await page.locator('#usr-tabla input[type=password]').count() === 0, 'no hay campos de contraseña en usuarios activos');
@@ -293,17 +294,53 @@ const ok = (c, m) => { if (c) console.log('  ok   ' + m); else { fallos++; conso
   ok(await page.locator('tr[data-user="Lupe"] input[type=password]').inputValue() === '', 'la contraseña nunca se muestra (campo vacío al editar)');
   ok(await page.locator('tr[data-user="Lupe"] .adm-eliminar').count() === 0, 'no hay botón de borrar usuarios');
 
-  // ---- Metas
-  await page.click('#btn-metas');
-  await page.waitForSelector('#met-tabla tbody tr');
-  ok(await page.isVisible('#metas-editor'), 'Ricardo ve el editor de metas');
-  await page.click('#met-agregar');
-  await page.fill('#met-tabla tr.is-nueva input[aria-label=Periodo]', '2026-12');
-  await page.fill('#met-tabla tr.is-nueva input[aria-label="Meta de ingresos"]', '33000');
-  await page.click('#met-tabla tr.is-nueva .adm-guardar');
-  await page.waitForSelector('#met-tabla tr.is-nueva', { state: 'detached' });
+  // ---- Metas (Datos > Metas)
+  await page.selectOption('#selDatos', 'metas');
+  await page.waitForSelector('#formMeta');
+  await page.fill('#f-mes', '2026-12');
+  await page.fill('#f-ing', '33000');
+  await page.click('#btnGuardar');
+  await page.waitForSelector('#msg-ok:not([hidden])');
   ok(true, 'meta 2026-12 guardada');
   await page.screenshot({ path: FOTOS + '/6-metas.png', fullPage: true });
+
+  // ---- Nómina (Datos > Nómina)
+  await page.selectOption('#selDatos', 'nomina');
+  await page.waitForSelector('#nom-tabla tbody tr[data-user]');
+  ok(await page.locator('#nom-tabla tbody tr[data-user]').count() === 2, 'nómina: solo los usuarios activos');
+  await page.click('#nom-tabla tr[data-user="Dan"] .nom-editar');
+  ok(await page.locator('#nom-tabla tr[data-user="Dan"] .nom-guardar').isDisabled(), 'nómina: Guardar deshabilitado sin cambios');
+  await page.fill('#nom-tabla tr[data-user="Dan"] input[aria-label="Nómina semanal"]', '1470');
+  await page.click('#nom-tabla tr[data-user="Dan"] .nom-guardar');
+  await page.waitForSelector('#nom-tabla tr.adm-msgrow');
+  ok((await page.locator('#nom-tabla tr.adm-msgrow').innerText()).includes('dia_pago'), 'nómina sin día de pago: el servidor lo rechaza');
+  await page.selectOption('#nom-tabla tr[data-user="Dan"] select[aria-label="Día de pago"]', 'viernes');
+  await page.click('#nom-tabla tr[data-user="Dan"] .nom-guardar');
+  await page.waitForSelector('#nom-tabla tr[data-user="Dan"].is-locked');
+  ok((await page.locator('#nom-tabla tr[data-user="Dan"]').innerText()).includes('1,470.00'), 'nómina de 1470 guardada (sin redondeos)');
+
+  // ---- Gastos recurrentes (Datos > Gastos recurrentes)
+  await page.selectOption('#selDatos', 'recurrentes');
+  await page.waitForSelector('#rec-tipo');
+  ok(await page.isDisabled('#rec-dia') && await page.isDisabled('#rec-fecha'), 'recurrentes: día y fecha deshabilitados sin periodicidad');
+  await page.fill('#rec-tipo', 'Renta'); await page.fill('#rec-concepto', 'Renta local'); await page.fill('#rec-monto', '12000.50');
+  await page.selectOption('#rec-per', 'mensual');
+  ok(await page.isEnabled('#rec-fecha') && await page.isDisabled('#rec-dia'), 'recurrentes: mensual pide la fecha');
+  await page.fill('#rec-fecha', await page.getAttribute('#rec-fecha', 'min'));
+  await page.click('#adm-recurrentes button[type=submit]');
+  await page.waitForSelector('#rec-tabla tbody tr[data-id]');
+  await page.click('#rec-tabla .rec-editar');
+  await page.fill('#rec-tabla input[aria-label="Concepto"]', 'Renta local 2');
+  await page.click('#btn-revision');
+  ok(await page.isVisible('#tab-datos'), 'recurrentes: no deja salir con cambios sin guardar');
+  await page.click('#rec-tabla .rec-guardar');
+  await page.waitForSelector('#rec-tabla tr.is-locked');
+  await page.click('#rec-tabla .rec-eliminar');
+  await page.waitForSelector('#adm-dialogo[open]');
+  await page.click('#adm-d-aceptar');
+  await page.waitForSelector('#rec-tabla tbody tr[data-id]', { state: 'detached' });
+  ok(true, 'gasto recurrente creado, editado y eliminado');
+  await page.screenshot({ path: FOTOS + '/7-recurrentes.png', fullPage: true });
   await page.click('#btnSalir');
 
   // Lupe (inactiva) no puede entrar; Dan sigue bien

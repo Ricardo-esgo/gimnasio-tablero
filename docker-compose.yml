@@ -27,6 +27,10 @@ services:
       # RESPALDO_HORAS: "24"
       # RESPALDOS_CONSERVAR: "14"
       # TZ: America/Mexico_City
+      # AMBIENTE: produccion                           «qa» = tema claro y etiqueta de versión
+      # PAGOS_AUTOMATICOS: "true"                      (por omisión true; no hace falta definirla, ni en QA) nómina, bonos y gastos recurrentes se registran solos cada día; "false" apaga el proceso
+      # PAGOS_HORA: "6"                                hora local del proceso diario de pagos
+      # PAGOS_FORMA_NOMINA: efectivo                   «efectivo» o «electronico»: cómo se registran nómina y bono
       # MONITOR_PUSH_URL: ${MONITOR_PUSH_URL_TABLERO:-} dirección «push» de tu monitor (Uptime Kuma)
     volumes:
       - ${DATOS_RUTA_HOST:?Define DATOS_RUTA_HOST en el archivo .env (carpeta de datos del servidor)}:/datos
@@ -44,8 +48,9 @@ services:
       SERVICIO: telegram                               # lo que lo distingue del tablero
       TG_TOKEN: ${TG_TOKEN:-}                          # token del bot DE ESTE ambiente; solo vive en .env
       TG_CHATS: ${TG_CHATS:-}                          # id=alias:tipos;id=alias:tipos (vacío = solo descubrir chats)
-      TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}      # turno fijo por persona, p. ej. Jeremy=M;Rodolfo=V
+      # El turno de cada persona se captura en el tablero (Datos > Nómina: usuario, nombre de Telegram y turno). Ya no se pone aquí.
       # TG_AMBIENTE: produccion                        «qa» = una hora vale un día y turnos por marca J/R
+      # TG_TURNOS_PERSONAL: Jeremy=M;Rodolfo=V          (opcional; respaldo si la tabla de usuarios no trae el turno. Lo que diga la tabla manda)
       # TG_CONSERVAR_DIAS: "1"                         días que se guarda una foto YA procesada
       # TG_CONSERVAR_MENSAJES_DIAS: "30"
       # TG_FOTOS_MAX_MB: "1024"
@@ -69,14 +74,18 @@ services:
     environment:
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       TG_CHATS: ${TG_CHATS:-}                          # los mismos que el receptor
-      TG_TURNOS_PERSONAL: ${TG_TURNOS_PERSONAL:-}
       # IA_MODO: real                                  «sombra» = lee y calcula sin tocar el tablero (prueba)
       # TG_AMBIENTE: produccion                        el mismo que el receptor
       # API_URL: http://tablero:8080                   la clave de escritura la toma sola del tablero (<datos>/secretos)
       # IA_MODELO:                                     (vacío = el que Claude Code use por omisión)
-      # IA_ESPERA_SEG: "20"
+      # IA_ESPERA_SEG: "60"                          un cierre se lee cuando pasa este tiempo desde que llegó su última imagen (lo único que espera)
+      # IA_RAPIDO_SEG: "0.4"                          cada cuántos segundos revisa gastos, voz y fotos (lo que se contesta enseguida)
+      # IA_MODELO_RAPIDO:                             (vacío = IA_MODELO) modelo para lo rápido: gastos, clasificar fotos
+      # IA_CLASIFICAR_IMAGENES: "si"                  Claude mira cada foto del chat de cierres al llegar y descarta gastos y otros temas
+      # IA_ACLARACION_QUIETUD_SEG: "20"               segundos sin mensajes del autor para dar por terminada una aclaración
+      # GASTO_QUIETUD_SEG: "0"                        espera antes de la siguiente pregunta de un gasto (0 = enseguida)
       # IA_INTERVALO_SEG: "5"
-      # IA_RECORDATORIOS: "si"
+      # RECORDATORIOS_AUTOMATICOS: "true"             (por omisión true; no hace falta definirla) "false" = el bot no manda los recordatorios del cierre que falta (15:30/16:00 y 23:00/23:30)
       # IA_ACLARACIONES: "si"
       # IA_GASTOS: "si"
       # IA_BOTONES: "si"

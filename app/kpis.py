@@ -82,3 +82,12 @@ def metas(con):
 def leer_todo(con):
     return {"ingresos_diarios": ingresos_diarios(con), "egresos_mensual": egresos_mensual(con),
             "ventas_mes": ventas_mensual(con), "metas": metas(con)}
+
+
+def para_invitado(todo):
+    """El perfil invitado solo ve «Meta del mes»: ingresos por día, metas y ventas por turno. De los gastos solo recibe, por mes, si está
+    completo y cuántos cierres faltan por revisar (lo que ese tablero necesita para saber si el mes está cerrado), sin categorías ni montos."""
+    por_mes = {}
+    for r in todo["egresos_mensual"]:
+        por_mes.setdefault(r["mes"], {"mes": r["mes"], "categoria": "Gastos", "monto": 0, "estado": r["estado"], "cierres_sin_revisar": r["cierres_sin_revisar"]})
+    return {"ingresos_diarios": todo["ingresos_diarios"], "egresos_mensual": list(por_mes.values()), "ventas_mes": todo["ventas_mes"], "metas": todo["metas"]}

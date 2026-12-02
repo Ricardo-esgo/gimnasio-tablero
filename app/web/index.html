@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tablero financiero del gimnasio</title>
+<title>Tablero Financiero</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -34,19 +34,21 @@
 
   <div class="fg-app" id="app" hidden>
   <div class="fg-user">
+    <span class="fg-amb" id="amb-version" hidden>Versión : <b id="lbl-version">—</b></span>
+    <span class="fg-amb" id="amb-qa" hidden>QA :</span>
     <span>Usuario: <b data-draw="lblUsuario">—</b></span>
     <button type="button" class="fg-btn fg-btn--sm" id="btnSalir">Cerrar sesión</button>
   </div>
   <div class="fg-top">
     <nav class="fg-tabs" role="tablist" aria-label="Secciones">
-      <button type="button" role="tab" class="fg-tabbtn is-on" id="btn-resumen" aria-selected="true" aria-controls="tab-resumen">Indicador de performance</button>
-      <button type="button" role="tab" class="fg-tabbtn" id="btn-metas" aria-selected="false" aria-controls="tab-metas">Metas</button>
+      <button type="button" role="tab" class="fg-tabbtn is-on" id="btn-mesmeta" aria-selected="true" aria-controls="tab-mesmeta" hidden>Meta del mes</button>
+      <button type="button" role="tab" class="fg-tabbtn" id="btn-resumen" aria-selected="false" aria-controls="tab-resumen" hidden>Indicadores</button>
+      <button type="button" role="tab" class="fg-tabbtn" id="btn-datos" aria-selected="false" aria-controls="tab-datos" hidden>Datos</button>
       <button type="button" role="tab" class="fg-tabbtn" id="btn-revision" aria-selected="false" aria-controls="tab-revision" hidden>Revisión</button>
-      <button type="button" role="tab" class="fg-tabbtn" id="btn-usuarios" aria-selected="false" aria-controls="tab-usuarios" hidden>Usuarios</button>
     </nav>
   </div>
 
-  <section class="fg-tab" id="tab-resumen" role="tabpanel" aria-labelledby="btn-resumen">
+  <section class="fg-tab is-off" id="tab-resumen" role="tabpanel" aria-labelledby="btn-resumen">
     <div class="fg-filters">
       <label class="fg-f fg-f--vista" for="selVista"><span>Gráfico</span>
         <select class="dash-select" id="selVista" aria-label="Gráfico">
@@ -360,40 +362,154 @@
     </div>
   </section>
 
-  <section class="fg-tab is-off" id="tab-metas" role="tabpanel" aria-labelledby="btn-metas">
-    <div class="fg-grid2">
+  <section class="fg-tab" id="tab-mesmeta" role="tabpanel" aria-labelledby="btn-mesmeta">
+    <section class="fg-card fg-sem" aria-label="Avance de la meta del mes">
+      <div class="fg-semhead">
+        <div class="fg-pill" data-draw="mm_pill" data-source="mm_acumulado">—</div>
+        <p class="fg-big"><span data-draw="mm_pct" data-source="mm_acumulado">—</span> <span class="fg-bigsub">de la meta de <span data-draw="mm_nombre" data-source="mm_acumulado">—</span></span></p>
+      </div>
+    </section>
+    <section class="fg-card" aria-labelledby="h-mm">
+      <h2 class="fg-h" id="h-mm">Meta del mes</h2>
+      <p class="fg-cap">Ingresos acumulados del mes contra el ritmo de la meta, en porcentaje de la meta. La línea punteada es el ritmo esperado; al llegar al 100 % del mes se cumple la meta.</p>
+      <div class="fg-chart fg-chart--grande dash-skeleton" id="chartMeta" data-draw="chartMeta" data-source="mm_acumulado"></div>
+    </section>
+    <section class="fg-card fg-card--grafico-primero" aria-labelledby="h-mt">
+      <div class="fg-chart fg-chart--chica dash-skeleton" id="chartTurnos" data-draw="chartTurnos" data-source="mm_turnos"></div>
+      <h2 class="fg-h" id="h-mt">Aporte de cada turno a las ventas acumuladas</h2>
+      <p class="fg-cap">Qué porcentaje de las ventas acumuladas del mes puso cada turno.</p>
+    </section>
+    <details class="fg-foot">
+      <summary>Cómo se calcula</summary>
+      <div class="fg-desc">
+        <ul>
+          <li>Mes que se muestra: el mes en curso empieza a contar desde el primer lunes del mes. Antes de ese lunes (incluido el primer domingo) se sigue mostrando el mes anterior.</li>
+          <li>Las gráficas muestran solo porcentajes: no aparecen montos ni el valor de la meta. El porcentaje es lo acumulado ÷ la meta del mes (la propia del mes o, si no hay, la estándar).</li>
+          <li>Mientras el mes no esté cerrado, los colores se ven semitransparentes y con contorno punteado. Un mes se cierra cuando tiene Nómina y Renta capturadas, todos sus cierres de caja están revisados y el mes ya terminó; entonces los colores se ven sólidos.</li>
+          <li>Aporte por turno: ventas del turno ÷ ventas acumuladas del mes. Los cierres especiales (TM, TD…) se agrupan en «Otros turnos».</li>
+          <li>Quién lo ve: invitado, user y admin.</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+
+  <section class="fg-tab is-off" id="tab-datos" role="tabpanel" aria-labelledby="btn-datos">
+    <div class="fg-filters fg-filters--datos">
+      <label class="fg-f fg-f--vista" for="selDatos"><span>Datos</span>
+        <select class="dash-select" id="selDatos" aria-label="Datos">
+          <option value="metas" selected>Metas</option>
+          <option value="usuarios">Usuarios</option>
+          <option value="nomina">Nómina</option>
+          <option value="recurrentes">Gastos recurrentes</option>
+        </select>
+      </label>
+    </div>
+    <div class="fg-sub" id="sub-metas">
+        <div class="fg-grid2">
+      <section class="fg-card" aria-labelledby="h-form">
+        <h2 class="fg-h" id="h-form">Meta de un mes</h2>
+        <p class="fg-cap">Crea o modifica la meta de un mes. Si dejas un campo vacío, ese mes usa la meta estándar.</p>
+        <form class="fg-form" id="formMeta" autocomplete="off">
+          <label for="f-mes">Mes</label>
+          <input class="fg-in" id="f-mes" type="month" min="2020-01" required>
+          <label for="f-ing">Meta de ingresos</label>
+          <input class="fg-in" id="f-ing" type="number" inputmode="decimal" min="0" step="any" placeholder="Estándar">
+          <label for="f-soc">Meta de socios activos</label>
+          <input class="fg-in" id="f-soc" type="number" inputmode="numeric" min="0" step="1" placeholder="Estándar">
+          <div class="fg-actions">
+            <button class="fg-btn fg-btn--pri" id="btnGuardar" type="submit">Guardar meta</button>
+            <button class="fg-btn" id="btnLimpiar" type="button">Limpiar</button>
+          </div>
+        </form>
+      </section>
+
       <section class="fg-card" aria-labelledby="h-std">
         <h2 class="fg-h" id="h-std">Meta estándar</h2>
         <p class="fg-cap">Se usa en todos los meses que no tienen una meta propia.</p>
-        <dl class="fg-stats">
-          <div><dt>Meta de ingresos</dt><dd data-draw="std_ing">—</dd></div>
-          <div><dt>Meta de socios activos</dt><dd data-draw="std_soc">—</dd></div>
-        </dl>
-      </section>
-      <section class="fg-card" aria-labelledby="h-como">
-        <h2 class="fg-h" id="h-como">Dónde se cambian las metas</h2>
-        <p class="fg-cap" id="metas-ayuda-user">Las metas las cambia un administrador. Si necesitas ajustar una, pídeselo.</p>
-        <p class="fg-cap" id="metas-ayuda-admin" hidden>Como administrador puedes cambiar las metas en la sección de abajo, “Editar metas”. El tablero se actualiza solo.</p>
+        <form class="fg-form" id="formStd" autocomplete="off">
+          <label for="s-ing">Meta de ingresos</label>
+          <input class="fg-in" id="s-ing" type="number" inputmode="decimal" min="1" step="any" required>
+          <label for="s-soc">Meta de socios activos</label>
+          <input class="fg-in" id="s-soc" type="number" inputmode="numeric" min="0" step="1" placeholder="Sin meta">
+          <div class="fg-actions">
+            <button class="fg-btn fg-btn--pri" id="btnStd" type="submit">Guardar estándar</button>
+          </div>
+        </form>
       </section>
     </div>
 
+    <p class="fg-msg" id="msg-ok" role="status" hidden>Meta guardada.</p>
+    <p class="fg-msg" id="msg-del" role="status" hidden>Meta eliminada.</p>
+    <p class="fg-msg fg-msg--bad" id="msg-err" role="alert" hidden>No se guardó el cambio. Revisa los datos e inténtalo otra vez.</p>
+    <p class="fg-msg fg-msg--bad" id="msg-inv" role="alert" hidden>Elige un mes y define al menos una meta. Los montos no pueden ser negativos.</p>
+
     <section class="fg-card" aria-labelledby="h-lista">
       <h2 class="fg-h" id="h-lista">Metas por mes</h2>
-      <p class="fg-empty" id="metas-vacio" hidden>Todavía no hay metas por mes. Todos los meses usan la meta estándar.</p>
+      <p class="fg-empty" id="metas-vacio" hidden>Todavía no hay metas por mes. Todos los meses usan la meta estándar. Agrega la primera en el formulario de arriba.</p>
       <div class="fg-scroll">
         <table class="fg-table" id="tablaMetas" data-row-key="id">
-          <thead><tr><th>Mes</th><th class="num">Meta de ingresos</th><th class="num">Meta de socios</th></tr></thead>
+          <thead><tr><th data-field="id">Mes</th><th data-field="ingresos" class="num">Meta de ingresos</th><th data-field="socios" class="num">Meta de socios</th><th class="act"><span class="fg-sr">Acciones</span></th></tr></thead>
           <tbody data-draw="tbodyMetas"></tbody>
         </table>
       </div>
     </section>
-
-    <section class="fg-card" id="metas-editor" aria-labelledby="h-editar-metas" hidden>
-      <h2 class="fg-h" id="h-editar-metas">Editar metas</h2>
-      <p class="fg-cap">Una fila por periodo: “estandar” o un mes AAAA-MM. Deja vacía una meta para no fijarla.</p>
-      <div id="adm-metas"></div>
+    </div>
+    <div class="fg-sub is-off" id="sub-usuarios">
+    <section class="fg-card" aria-labelledby="h-usuarios">
+      <div class="adm-cab">
+        <h2 class="fg-h" id="h-usuarios">Usuarios</h2>
+        <details class="fg-foot">
+          <summary>Instrucciones</summary>
+          <ul>
+            <li>Un usuario activo está bloqueado: inactívalo para editarlo y vuelve a activarlo al terminar.</li>
+            <li>La contraseña nunca se muestra y se pide dos veces al guardarla.</li>
+            <li>Para activar un usuario deben estar completos su nombre, su perfil y su contraseña.</li>
+            <li>Perfiles: admin ve todo; user ve Indicadores y la meta del mes; invitado solo ve la meta del mes.</li>
+            <li>Los usuarios no se borran, solo se inactivan. Siempre debe quedar al menos un administrador activo.</li>
+          </ul>
+        </details>
+      </div>
+      <div id="adm-usuarios"></div>
     </section>
+    </div>
+    <div class="fg-sub is-off" id="sub-nomina">
+      <section class="fg-card" aria-labelledby="h-nomina">
+        <div class="adm-cab">
+          <h2 class="fg-h" id="h-nomina">Nómina</h2>
+          <details class="fg-foot">
+            <summary>Instrucciones</summary>
+            <ul>
+              <li>Aquí están los usuarios activos con los datos que usan la carga automática y el pago de nómina. Pulsa Editar en una fila para cambiarla; Guardar se habilita cuando cambias algo y Cancelar descarta los cambios. En los dos casos la fila vuelve a solo lectura.</li>
+              <li>Nombre Telegram es el nombre con el que la persona aparece en el grupo de Telegram: así se sabe quién reporta. Turno: vacío, M o V.</li>
+              <li>Nómina es el pago semanal y Día de pago el día de la semana en que se registra. Si hay nómina, el día es obligatorio.</li>
+              <li>Bono es el monto del bono «Meta del mes»: se paga el primer sábado del mes si los ingresos del mes anterior superaron la meta. Vacío significa sin bono.</li>
+            </ul>
+          </details>
+        </div>
+        <div id="adm-nomina"></div>
+      </section>
+    </div>
+    <div class="fg-sub is-off" id="sub-recurrentes">
+      <section class="fg-card" aria-labelledby="h-recurrentes">
+        <div class="adm-cab">
+          <h2 class="fg-h" id="h-recurrentes">Gastos recurrentes</h2>
+          <details class="fg-foot">
+            <summary>Instrucciones</summary>
+            <ul>
+              <li>Son gastos que no son de nómina y se repiten solos: renta, internet, garrafones, suscripciones… El servidor los registra cada vez que toca, sin revisar y en verde (para que los apruebes en Revisión).</li>
+              <li>Tipo, concepto, monto y forma de pago (efectivo o electrónico) describen el gasto. Periodicidad: diario, semanal, quincenal, mensual, bimensual, trimestral o anual.</li>
+              <li>Semanal pide el día de la semana. Quincenal (cada 2 semanas, el mismo día), mensual, bimensual, trimestral y anual piden la fecha de la primera vez, a partir de mañana; desde ahí se repite. Si el día no existe en un mes (por ejemplo el 31), se usa el último día de ese mes.</li>
+              <li>Con Editar cambias tipo, concepto, monto, forma de pago, si está activo y la fecha de la próxima vez (a partir de mañana; en semanal también cambia el día de la semana, y desde esa fecha se sigue repitiendo). Un gasto inactivo deja de generarse. La periodicidad no se cambia: crea otro gasto. Puedes tener varios del mismo tipo y periodicidad.</li>
+              <li>Eliminar borra el gasto recurrente de forma definitiva (pide confirmación): deja de generarse y los gastos que ya generó se conservan.</li>
+            </ul>
+          </details>
+        </div>
+        <div id="adm-recurrentes"></div>
+      </section>
+    </div>
   </section>
+
 
   <section class="fg-tab is-off" id="tab-revision" role="tabpanel" aria-labelledby="btn-revision">
     <section class="fg-card" aria-labelledby="h-revision">
@@ -416,27 +532,10 @@
     </section>
   </section>
 
-  <section class="fg-tab is-off" id="tab-usuarios" role="tabpanel" aria-labelledby="btn-usuarios">
-    <section class="fg-card" aria-labelledby="h-usuarios">
-      <div class="adm-cab">
-        <h2 class="fg-h" id="h-usuarios">Usuarios</h2>
-        <details class="fg-foot">
-          <summary>Instrucciones</summary>
-          <ul>
-            <li>Un usuario activo está bloqueado: inactívalo para editarlo y vuelve a activarlo al terminar.</li>
-            <li>La contraseña nunca se muestra y se pide dos veces al guardarla.</li>
-            <li>Para activar un usuario deben estar completos su nombre, su perfil y su contraseña.</li>
-            <li>Los usuarios no se borran, solo se inactivan. Siempre debe quedar al menos un administrador activo.</li>
-          </ul>
-        </details>
-      </div>
-      <div id="adm-usuarios"></div>
-    </section>
-  </section>
   </div>
+  <dialog id="adm-dialogo" class="fg-dialog"></dialog>
 </div>
 </div>
-<dialog id="adm-dialogo" class="fg-dialog"></dialog>
 <script src="vendor/d3.min.js"></script>
 <script src="shim.js"></script>
 <script src="page.js"></script>

@@ -1,4 +1,4 @@
-/* Pantallas de administración: Revisión (ingresos y egresos), Usuarios y edición de Metas. Solo las ve el perfil admin.
+/* Pantallas de administración: Revisión (ingresos y egresos) y, en Datos, Usuarios, Nómina y Gastos recurrentes (las Metas se editan en page.js). Solo las ve el perfil admin.
    Reglas que cumple esta pantalla (el servidor las vuelve a verificar, aquí solo se muestran):
    - Un registro revisado (o un usuario activo) está bloqueado: se muestra como texto. Quitarle la palomita se guarda de inmediato
      y lo vuelve editable; ahí aparece el botón Eliminar.
@@ -108,13 +108,19 @@
   const rev = { verRevisados: true, tabla: 'ingresos', mes: null, meses: [], filas: [], sug: { personal: [], turnos: [], tipos_egreso: [] }, aviso: '' };
   const errs = { filas: [], aviso: '', hora: '' };
   const usr = { filas: [], aviso: '' };
-  const met = { filas: [], aviso: '' };
+  const nom = { filas: [], aviso: '', cargado: false, cargando: false };
+  const rec = { filas: [], aviso: '', cargado: false, cargando: false, zona: null, zonaMsg: null };
+  const el = { get nom() { return $('adm-nomina'); }, get rec() { return $('adm-recurrentes'); } };
 
   const hayCambios = (filas) => filas.some((f) => f.nuevo || f.sucio);
-  const hayCambiosAbiertos = () => hayCambios(rev.filas) || hayCambios(usr.filas) || hayCambios(met.filas);
+  const hayNom = () => nom.filas.some((f) => f.edit && nomCambio(f));
+  const hayRec = () => rec.filas.some((f) => f.edit && recCambio(f));
+  const hayCambiosAbiertos = () => hayCambios(rev.filas) || hayCambios(usr.filas) || hayNom() || hayRec();
   const avisoSalir = () => {
     const txt = 'Hay cambios sin guardar. Guárdalos o descártalos antes de salir.';
-    [rev, usr, met].forEach((e) => { if (hayCambios(e.filas)) { e.aviso = txt; } });
+    [rev, usr].forEach((e) => { if (hayCambios(e.filas)) { e.aviso = txt; } });
+    if (hayNom()) nom.aviso = txt;
+    if (hayRec()) rec.aviso = txt;
     pintarTodo();
   };
   window.addEventListener('beforeunload', (ev) => { if (perfil === 'admin' && hayCambiosAbiertos()) { ev.preventDefault(); ev.returnValue = ''; } });
@@ -553,7 +559,8 @@
       const selPerfil = h('select', { class: 'dash-select', 'aria-label': 'Perfil' },
         h('option', { value: '', text: '(sin perfil)', selected: !f.v.perfil }),
         h('option', { value: 'admin', text: 'admin', selected: f.v.perfil === 'admin' }),
-        h('option', { value: 'user', text: 'user', selected: f.v.perfil === 'user' }));
+        h('option', { value: 'user', text: 'user', selected: f.v.perfil === 'user' }),
+        h('option', { value: 'invitado', text: 'invitado', selected: f.v.perfil === 'invitado' }));
       selPerfil.addEventListener('change', () => { f.v.perfil = selPerfil.value; f.sucio = true; f.msg = ''; refrescar(); });
       const inClave = h('input', { class: 'fg-in adm-in', type: 'password', value: '', autocomplete: 'new-password', 'aria-label': 'Nueva contraseña',
         placeholder: f.nuevo ? 'Contraseña' : (f.srv.tiene_clave ? 'Sin cambio' : 'Falta contraseña') });
@@ -567,7 +574,7 @@
         const d = await dialogo({ titulo: 'Inactivar usuario', parrafos: ['“' + f.srv.user + '” dejará de poder entrar al tablero. Después podrás editarlo y volver a activarlo.'], aceptar: 'Inactivar', cancelar: 'Cancelar', peligro: true });
         if (!d.ok) { chk.checked = true; return; }
         const r = await api('PUT', '/api/admin/usuarios/' + encodeURIComponent(f.srv.user), { datos: { activo: 0 } });
-        if (r.ok) { Object.assign(f, filaUsuario(r.datos.usuario)); usr.aviso = ''; }
+        if (r.ok) { Object.assign(f, filaUsuario(r.datos.usuario)); usr.aviso = ''; refrescarNomina(); }
         else { f.msg = r.datos.error || 'No se pudo inactivar.'; chk.checked = true; }
         pintarUsuarios();
       } else {
@@ -606,66 +613,311 @@
     if (!r.ok) { f.msg = r.datos.error || 'No se pudo guardar.'; if (r.status === 404) { await cargarUsuarios(); return; } pintarUsuarios(); return; }
     Object.assign(f, filaUsuario(r.datos.usuario));
     usr.aviso = '';
+    refrescarNomina();
     pintarUsuarios();
   };
 
-  /* ================================================================ METAS */
+  /* ================================================================ NÓMINA y GASTOS RECURRENTES (pestaña Datos) */
 
-  const filaMeta = (s) => ({ srv: s, v: { periodo: s.periodo, meta_ingresos: s.meta_ingresos, meta_socios: s.meta_socios, notas: s.notas || '', lectura: s.lectura || '' }, nuevo: false, sucio: false, msg: '' });
-  const metaNueva = () => ({ srv: null, v: { periodo: '', meta_ingresos: '', meta_socios: '', notas: '', lectura: '' }, nuevo: true, sucio: true, msg: '' });
-
-  const cargarMetas = async () => {
-    const r = await api('GET', '/api/admin/metas');
-    if (!r.ok) { met.aviso = r.datos.error || 'No se pudieron cargar las metas.'; pintarMetas(); return; }
-    met.filas = r.datos.metas.map(filaMeta);
-    met.aviso = '';
-    pintarMetas();
+  const DIAS_PAGO = ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
+  const TIPOS_BASE = ['Nómina', 'Renta', 'Mercancia', 'Insumos', 'Servicios'];
+  const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const categoriasEgreso = () => {
+    const cats = new Map();
+    (rev.sug.tipos_egreso || []).concat(TIPOS_BASE).forEach((t) => { if (!cats.has(norm(t))) cats.set(norm(t), t); });
+    return cats;
   };
+  const REC_PERIODOS = [['diario', 'Diario'], ['semanal', 'Semanal'], ['quincenal', 'Quincenal'], ['mensual', 'Mensual'], ['bimensual', 'Bimensual'], ['trimestral', 'Trimestral'], ['anual', 'Anual']];
+  const REC_CON_FECHA = ['quincenal', 'mensual', 'bimensual', 'trimestral', 'anual'];
+  const REC_MESES = { mensual: 1, bimensual: 2, trimestral: 3, anual: 12 };
+  const p2 = (n) => String(n).padStart(2, '0');
+  const isoFecha = (d) => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+  const fechaIso = (s) => new Date(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10));
+  const masDias = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  const masMeses = (d, n) => { const r = new Date(d.getFullYear(), d.getMonth() + n, 1); r.setDate(Math.min(d.getDate(), new Date(r.getFullYear(), r.getMonth() + 1, 0).getDate())); return r; };
+  const hoyIso = () => isoFecha(new Date());
+  const mananaIso = () => isoFecha(masDias(new Date(), 1));
+  const dias = (a, b) => Math.round((Date.UTC(+a.slice(0, 4), +a.slice(5, 7) - 1, +a.slice(8, 10)) - Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10))) / 86400000);
+  /* Primera vez que toca el gasto el día `desde` o después (solo para mostrar; el servidor es quien lo genera). Quincenal = cada 14 días. */
+  const proximaRec = (g, desde) => {
+    const d0 = fechaIso(g.primera_fecha && g.primera_fecha > desde && (g.periodicidad === 'diario' || g.periodicidad === 'semanal') ? g.primera_fecha : desde);
+    if (g.periodicidad === 'diario') return isoFecha(d0);
+    if (g.periodicidad === 'semanal') { const meta = DIAS_PAGO.indexOf(g.dia_semana); return isoFecha(masDias(d0, (meta - ((d0.getDay() + 6) % 7) + 7) % 7)); }
+    const primera = fechaIso(g.primera_fecha);
+    if (g.periodicidad === 'quincenal') { if (primera >= d0) return g.primera_fecha; return isoFecha(masDias(primera, 14 * Math.ceil(dias(desde, g.primera_fecha) / 14))); }
+    const paso = REC_MESES[g.periodicidad];
+    for (let k = 0; k < 4000; k++) { const o = masMeses(primera, k * paso); if (o >= d0) return isoFecha(o); }
+    return '';
+  };
+  const descRec = (g) => (g.periodicidad === 'diario' ? 'Diario' : g.periodicidad === 'semanal' ? 'Semanal · ' + g.dia_semana : (REC_PERIODOS.find((p) => p[0] === g.periodicidad) || [0, g.periodicidad])[1] + ' · desde ' + g.primera_fecha);
+  const esperando = (t) => h('p', { class: 'fg-empty', text: t });
 
-  const pintarMetas = () => {
-    const raiz = $('adm-metas');
+  /* ================= Nómina ================= */
+  const valoresNom = (s) => ({
+    nombre_telegram: s.nombre_telegram || '', turno: s.turno || '',
+    nomina: s.nomina === null || s.nomina === undefined ? '' : String(s.nomina), dia_pago: s.dia_pago || '',
+    bono: s.bono === null || s.bono === undefined ? '' : String(s.bono),
+  });
+  const filaNomina = (s) => ({ srv: s, v: valoresNom(s), edit: false, ocupado: false, msg: '' });
+  const nomCambio = (f) => { const base = valoresNom(f.srv); return Object.keys(base).some((k) => String(f.v[k]).trim() !== base[k]); };
+
+  const cargarNomina = async () => {
+    nom.cargando = true;
+    const r = await api('GET', '/api/admin/nomina');
+    nom.cargando = false;
+    if (!r.ok) { nom.aviso = r.datos.error || 'No se pudo cargar la nómina.'; pintarNomina(); return; }
+    nom.filas = r.datos.usuarios.map(filaNomina);
+    nom.aviso = ''; nom.cargado = true;
+    pintarNomina();
+  };
+  const refrescarNomina = () => { nom.cargado = false; nom.aviso = ''; if (el.nom && !nom.cargando) pintarNomina(); };
+
+  const pintarNomina = () => {
+    const raiz = el.nom;
     if (!raiz || perfil !== 'admin') return;
+    if (!nom.cargado) {
+      vaciar(raiz);
+      if (nom.aviso) { poner(raiz, mensaje(nom.aviso, false), h('div', { class: 'fg-actions' }, h('button', { type: 'button', class: 'fg-btn', id: 'nom-reintentar', text: 'Reintentar', onclick: () => { nom.aviso = ''; pintarNomina(); } }))); return; }
+      poner(raiz, esperando('Cargando nómina…'));
+      if (!nom.cargando) cargarNomina();
+      return;
+    }
     const cuerpo = h('tbody', null);
-    met.filas.forEach((f) => {
-      const btn = h('button', { type: 'button', class: 'fg-btn fg-btn--sm fg-btn--pri adm-guardar', text: 'Guardar', disabled: !(f.nuevo || f.sucio) });
-      const campo = (k, tipo, etiqueta, extra) => {
-        const i = h('input', { class: 'fg-in adm-in adm-in--' + (tipo === 'number' ? 'monto' : 'texto'), type: tipo, step: tipo === 'number' ? '0.01' : null, value: f.v[k] === null || f.v[k] === undefined ? '' : f.v[k], 'aria-label': etiqueta, ...(extra || {}) });
-        i.addEventListener('input', () => { f.v[k] = i.value; f.sucio = true; f.msg = ''; btn.disabled = false; });
-        return i;
-      };
-      btn.addEventListener('click', async () => {
-        btn.disabled = true; f.msg = '';
-        const periodo = f.nuevo ? f.v.periodo : f.srv.periodo;
-        const r = await api('PUT', '/api/admin/metas/' + encodeURIComponent(periodo.trim()), { datos: { meta_ingresos: f.v.meta_ingresos, meta_socios: f.v.meta_socios, notas: f.v.notas, lectura: f.v.lectura } });
-        if (r.ok) { Object.assign(f, filaMeta(r.datos.meta)); met.aviso = ''; await cargarMetas(); return; }
-        f.msg = r.datos.error || 'No se pudo guardar.'; pintarMetas();
-      });
-      cuerpo.append(h('tr', { class: f.nuevo ? 'is-nueva' : '', 'data-periodo': f.srv ? f.srv.periodo : null },
-        h('td', null, f.nuevo ? campo('periodo', 'text', 'Periodo', { placeholder: 'AAAA-MM', maxLength: 8 }) : h('span', { text: f.srv.periodo })),
-        h('td', null, campo('meta_ingresos', 'number', 'Meta de ingresos')),
-        h('td', null, campo('meta_socios', 'number', 'Meta de socios')),
-        h('td', null, campo('notas', 'text', 'Notas', { maxLength: 300 })),
-        h('td', { class: 'act' }, btn)));
-      if (f.msg) cuerpo.append(h('tr', { class: 'adm-msgrow' }, h('td', { colspan: 5 }, mensaje(f.msg, false))));
-    });
+    nom.filas.forEach((f) => cuerpo.append(...filaNominaDom(f)));
     vaciar(raiz);
     poner(raiz,
-      mensaje(met.aviso, false),
-      h('div', { class: 'fg-scroll' }, h('table', { class: 'fg-table adm-tabla', id: 'met-tabla' },
-        h('thead', null, h('tr', null, ['Periodo', 'Meta de ingresos', 'Meta de socios', 'Notas', ''].map((t) => h('th', { text: t })))), cuerpo)),
-      h('div', { class: 'fg-actions adm-pie' }, h('button', { type: 'button', class: 'fg-btn', id: 'met-agregar', text: 'Agregar meta', onclick: () => { met.filas.push(metaNueva()); pintarMetas(); } })));
+      mensaje(nom.aviso, false),
+      nom.filas.length ? null : esperando('No hay usuarios activos.'),
+      h('div', { class: 'fg-scroll' }, h('table', { class: 'fg-table adm-tabla', id: 'nom-tabla' },
+        h('thead', null, h('tr', null, ['Usuario', 'Nombre Telegram', 'Turno', 'Nómina semanal', 'Día de pago', 'Bono', ''].map((t, i) => h('th', { text: t, class: i === 3 || i === 5 ? 'num' : '' })))), cuerpo)));
+  };
+
+  const filaNominaDom = (f) => {
+    const tr = h('tr', { class: f.edit ? 'is-edicion' : 'is-locked', 'data-user': f.srv.user });
+    const acc = h('td', { class: 'act' });
+    const caja = h('div', { class: 'adm-acc' });
+    acc.append(caja);
+    if (!f.edit) {
+      tr.append(
+        celdaTexto(f.srv.user), celdaTexto(f.srv.nombre_telegram), celdaTexto(f.srv.turno),
+        h('td', { class: 'num', text: f.srv.nomina === null ? '—' : mxn.format(f.srv.nomina) }),
+        celdaTexto(f.srv.dia_pago),
+        h('td', { class: 'num', text: f.srv.bono === null ? 'Sin bono' : mxn.format(f.srv.bono) }));
+      caja.append(h('button', { type: 'button', class: 'fg-btn fg-btn--sm nom-editar', text: 'Editar', onclick: () => { f.edit = true; f.msg = ''; pintarNomina(); } }));
+    } else {
+      const btnGuardar = h('button', { type: 'button', class: 'fg-btn fg-btn--sm fg-btn--pri nom-guardar', text: 'Guardar' });
+      const refrescar = () => { btnGuardar.disabled = !nomCambio(f) || f.ocupado === true; };
+      const cambia = (campo, ctl) => ctl.addEventListener('input', () => { f.v[campo] = ctl.value; f.msg = ''; refrescar(); });
+      const inTg = h('input', { class: 'fg-in adm-in', type: 'text', maxLength: 60, value: f.v.nombre_telegram, 'aria-label': 'Nombre Telegram', autocomplete: 'off', spellcheck: false });
+      cambia('nombre_telegram', inTg);
+      const selTurno = h('select', { class: 'dash-select adm-in--sel', 'aria-label': 'Turno' },
+        h('option', { value: '', text: '(vacío)', selected: !f.v.turno }),
+        h('option', { value: 'M', text: 'M', selected: f.v.turno === 'M' }),
+        h('option', { value: 'V', text: 'V', selected: f.v.turno === 'V' }));
+      selTurno.addEventListener('change', () => { f.v.turno = selTurno.value; f.msg = ''; refrescar(); });
+      const inNom = h('input', { class: 'fg-in adm-in adm-in--monto', type: 'number', min: 0, step: 'any', value: f.v.nomina, 'aria-label': 'Nómina semanal', placeholder: 'Sin nómina' });
+      cambia('nomina', inNom);
+      const selDia = h('select', { class: 'dash-select adm-in--sel', 'aria-label': 'Día de pago' },
+        h('option', { value: '', text: '(sin día)', selected: !f.v.dia_pago }),
+        DIAS_PAGO.map((d) => h('option', { value: d, text: d, selected: f.v.dia_pago === d })));
+      selDia.addEventListener('change', () => { f.v.dia_pago = selDia.value; f.msg = ''; refrescar(); });
+      const inBono = h('input', { class: 'fg-in adm-in adm-in--monto', type: 'number', min: 0, step: 'any', value: f.v.bono, 'aria-label': 'Bono', placeholder: 'Sin bono' });
+      cambia('bono', inBono);
+      tr.append(celdaTexto(f.srv.user), h('td', null, inTg), h('td', null, selTurno), h('td', { class: 'num' }, inNom), h('td', null, selDia), h('td', { class: 'num' }, inBono));
+      btnGuardar.addEventListener('click', () => guardarNomina(f));
+      caja.append(
+        h('button', { type: 'button', class: 'fg-btn fg-btn--sm nom-cancelar', text: 'Cancelar', onclick: () => { f.v = valoresNom(f.srv); f.edit = false; f.msg = ''; nom.aviso = ''; pintarNomina(); } }),
+        btnGuardar);
+      refrescar();
+    }
+    tr.append(acc);
+    const filas = [tr];
+    if (f.msg) filas.push(h('tr', { class: 'adm-msgrow' }, h('td', { colspan: 7 }, mensaje(f.msg, false))));
+    return filas;
+  };
+
+  const guardarNomina = async (f) => {
+    f.ocupado = true; f.msg = '';
+    const r = await api('PUT', '/api/admin/nomina/' + encodeURIComponent(f.srv.user), { datos: Object.assign({}, f.v) });
+    f.ocupado = false;
+    if (!r.ok) { f.msg = r.datos.error || 'No se pudo guardar.'; if (r.status === 404 || r.status === 409) { await cargarNomina(); return; } pintarNomina(); return; }
+    Object.assign(f, filaNomina(r.datos.usuario));
+    nom.aviso = '';
+    pintarNomina();
+  };
+
+  /* ================= Gastos recurrentes ================= */
+  const msgRec = (texto, bueno) => { if (!rec.zonaMsg) return; vaciar(rec.zonaMsg); poner(rec.zonaMsg, mensaje(texto, bueno)); };
+  const cargarRecurrentes = async () => {
+    rec.cargando = true;
+    const r = await api('GET', '/api/admin/recurrentes');
+    rec.cargando = false;
+    if (!r.ok) { rec.aviso = r.datos.error || 'No se pudieron cargar los gastos recurrentes.'; pintarRecurrentes(); return; }
+    rec.filas = r.datos.recurrentes.map((s) => ({ srv: s, v: valoresRec(s), edit: false, ocupado: false, msg: '' }));
+    rec.aviso = ''; rec.cargado = true;
+    pintarRecurrentes();
+  };
+  const valoresRec = (s) => ({ tipo: s.tipo, concepto: s.concepto, monto: String(s.monto), forma_pago: s.forma_pago, activo: s.activo === 1, proxima: s.activo === 1 ? proximaRec(s, hoyIso()) : '' });
+  const recCambio = (f) => { const b = valoresRec(f.srv); return Object.keys(b).some((k) => (k === 'activo' ? f.v[k] !== b[k] : String(f.v[k]).trim() !== b[k])); };
+  const nombrePago = (p) => (p === 'efectivo' ? 'Efectivo' : 'Electrónico');
+
+  const formularioRec = () => {
+    const manana = mananaIso();
+    const lbl = (id, txt) => h('label', { for: id, text: txt });
+    const inTipo = h('input', { class: 'fg-in', id: 'rec-tipo', type: 'text', maxLength: 60, autocomplete: 'off', placeholder: 'Renta, Servicios, Insumos…' });
+    inTipo.setAttribute('list', 'adm-dl-rec-tipos');
+    const dl = h('datalist', { id: 'adm-dl-rec-tipos' }, [...categoriasEgreso().values()].map((t) => h('option', { value: t })));
+    const inConc = h('input', { class: 'fg-in', id: 'rec-concepto', type: 'text', maxLength: 120, autocomplete: 'off' });
+    const inMonto = h('input', { class: 'fg-in', id: 'rec-monto', type: 'number', min: 0.01, step: 'any', inputMode: 'decimal', placeholder: '0.00' });
+    const selPago = h('select', { class: 'dash-select', id: 'rec-pago' }, h('option', { value: 'efectivo', text: 'Efectivo' }), h('option', { value: 'electronico', text: 'Electrónico' }));
+    const selPer = h('select', { class: 'dash-select', id: 'rec-per' }, h('option', { value: '', text: 'Elige la periodicidad…' }), REC_PERIODOS.map((p) => h('option', { value: p[0], text: p[1] })));
+    const selDia = h('select', { class: 'dash-select', id: 'rec-dia', disabled: true }, h('option', { value: '', text: 'Día de la semana…' }), DIAS_PAGO.map((d) => h('option', { value: d, text: d })));
+    const inFecha = h('input', { class: 'fg-in', id: 'rec-fecha', type: 'date', min: manana, disabled: true });
+    const btnAgregar = h('button', { class: 'fg-btn fg-btn--pri', type: 'submit', text: 'Agregar gasto recurrente' });
+    const btnLimpiar = h('button', { class: 'fg-btn', type: 'button', text: 'Limpiar' });
+    rec.zonaMsg = h('div', { role: 'status' });
+    const ajustar = () => {
+      const p = selPer.value;
+      selDia.disabled = p !== 'semanal';
+      inFecha.disabled = !REC_CON_FECHA.includes(p);
+      if (selDia.disabled) selDia.value = '';
+      if (inFecha.disabled) inFecha.value = '';
+    };
+    const limpiar = () => { inTipo.value = ''; inConc.value = ''; inMonto.value = ''; selPago.value = 'efectivo'; selPer.value = ''; ajustar(); };
+    selPer.addEventListener('change', () => { ajustar(); msgRec('', true); });
+    btnLimpiar.addEventListener('click', () => { limpiar(); msgRec('', true); });
+    const form = h('form', { class: 'fg-form', autocomplete: 'off' },
+      lbl('rec-tipo', 'Tipo'), inTipo, dl,
+      lbl('rec-concepto', 'Concepto'), inConc,
+      lbl('rec-monto', 'Monto del pago'), inMonto,
+      lbl('rec-pago', 'Forma de pago'), selPago,
+      lbl('rec-per', 'Periodicidad'), selPer,
+      lbl('rec-dia', 'Día de la semana (solo semanal)'), selDia,
+      lbl('rec-fecha', 'Primera vez (desde mañana; quincenal, mensual, bimensual, trimestral y anual)'), inFecha,
+      h('p', { class: 'fg-cap', text: 'Cada gasto generado queda sin revisar y en verde.' }),
+      h('div', { class: 'fg-actions' }, btnAgregar, btnLimpiar),
+      rec.zonaMsg);
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      btnAgregar.disabled = true;
+      const r = await api('POST', '/api/admin/recurrentes', { datos: { tipo: inTipo.value, concepto: inConc.value, monto: inMonto.value, forma_pago: selPago.value, periodicidad: selPer.value, dia_semana: selDia.value, primera_fecha: inFecha.value } });
+      btnAgregar.disabled = false;
+      if (!r.ok) { msgRec(r.datos.error || 'No se pudo guardar.', false); return; }
+      limpiar();
+      msgRec('Gasto recurrente agregado.', true);
+      await cargarRecurrentes();
+    });
+    return form;
+  };
+
+  const pintarRecurrentes = () => {
+    const raiz = el.rec;
+    if (!raiz || perfil !== 'admin') return;
+    if (!rec.cargado) {
+      vaciar(raiz); rec.zona = null;
+      if (rec.aviso) { poner(raiz, mensaje(rec.aviso, false), h('div', { class: 'fg-actions' }, h('button', { type: 'button', class: 'fg-btn', id: 'rec-reintentar', text: 'Reintentar', onclick: () => { rec.aviso = ''; pintarRecurrentes(); } }))); return; }
+      poner(raiz, esperando('Cargando gastos recurrentes…'));
+      if (!rec.cargando) cargarRecurrentes();
+      return;
+    }
+    if (!rec.zona || !raiz.contains(rec.zona)) {
+      vaciar(raiz);
+      rec.zona = h('div', { class: 'fg-scroll' });
+      poner(raiz, h('h3', { class: 'fg-h', text: 'Agregar gasto recurrente' }), formularioRec(), h('h3', { class: 'fg-h', text: 'Gastos recurrentes registrados' }), rec.zona);
+    }
+    const hoy = hoyIso();
+    const cuerpo = h('tbody', null);
+    rec.filas.forEach((f) => cuerpo.append(...filaRecDom(f, hoy)));
+    vaciar(rec.zona);
+    poner(rec.zona,
+      mensaje(rec.aviso, false),
+      rec.filas.length ? null : esperando('Todavía no hay gastos recurrentes.'),
+      h('table', { class: 'fg-table adm-tabla', id: 'rec-tabla' },
+        h('thead', null, h('tr', null, ['Tipo', 'Concepto', 'Monto', 'Pago', 'Periodicidad', 'Próxima vez', 'Activo', ''].map((t, i) => h('th', { text: t, class: i === 2 ? 'num' : '' })))), cuerpo));
+  };
+
+  const filaRecDom = (f, hoy) => {
+    const g = f.srv;
+    const tr = h('tr', { class: f.edit ? 'is-edicion' : 'is-locked', 'data-id': g.id });
+    const caja = h('div', { class: 'adm-acc' });
+    const acc = h('td', { class: 'act' }, caja);
+    const proxima = g.activo === 1 ? proximaRec(g, hoy) : '';
+    if (!f.edit) {
+      tr.append(celdaTexto(g.tipo), celdaTexto(g.concepto), h('td', { class: 'num', text: mxn.format(g.monto) }), celdaTexto(nombrePago(g.forma_pago)),
+        celdaTexto(descRec(g)), celdaTexto(proxima), celdaTexto(g.activo === 1 ? 'Sí' : 'No'));
+      caja.append(
+        h('button', { type: 'button', class: 'fg-btn fg-btn--sm rec-editar', text: 'Editar', onclick: () => { f.edit = true; f.msg = ''; f.v = valoresRec(g); pintarRecurrentes(); } }),
+        h('button', { type: 'button', class: 'fg-btn fg-btn--sm fg-btn--bad rec-eliminar', text: 'Eliminar', onclick: () => eliminarRec(f) }));
+    } else {
+      const btnGuardar = h('button', { type: 'button', class: 'fg-btn fg-btn--sm fg-btn--pri rec-guardar', text: 'Guardar' });
+      const refrescar = () => { btnGuardar.disabled = !recCambio(f) || f.ocupado === true; };
+      const txt = (campo, max, etiqueta) => { const i = h('input', { class: 'fg-in adm-in', type: 'text', maxLength: max, value: f.v[campo], 'aria-label': etiqueta, autocomplete: 'off' }); i.addEventListener('input', () => { f.v[campo] = i.value; f.msg = ''; refrescar(); }); return i; };
+      const inMonto = h('input', { class: 'fg-in adm-in adm-in--monto', type: 'number', min: 0.01, step: 'any', value: f.v.monto, 'aria-label': 'Monto' });
+      inMonto.addEventListener('input', () => { f.v.monto = inMonto.value; f.msg = ''; refrescar(); });
+      const selPago = h('select', { class: 'dash-select adm-in--sel', 'aria-label': 'Forma de pago' },
+        h('option', { value: 'efectivo', text: 'Efectivo', selected: f.v.forma_pago === 'efectivo' }), h('option', { value: 'electronico', text: 'Electrónico', selected: f.v.forma_pago === 'electronico' }));
+      selPago.addEventListener('change', () => { f.v.forma_pago = selPago.value; f.msg = ''; refrescar(); });
+      const inProx = h('input', { class: 'fg-in adm-in', type: 'date', min: mananaIso(), value: f.v.proxima, 'aria-label': 'Próxima vez' });
+      inProx.addEventListener('input', () => { f.v.proxima = inProx.value; f.msg = ''; refrescar(); });
+      const chk = h('input', { type: 'checkbox', checked: f.v.activo, 'aria-label': 'Activo' });
+      chk.addEventListener('change', () => { f.v.activo = chk.checked; f.msg = ''; refrescar(); });
+      tr.append(h('td', null, txt('tipo', 60, 'Tipo')), h('td', null, txt('concepto', 120, 'Concepto')), h('td', { class: 'num' }, inMonto), h('td', null, selPago),
+        celdaTexto(descRec(g)), h('td', null, inProx), h('td', null, chk));
+      caja.append(
+        h('button', { type: 'button', class: 'fg-btn fg-btn--sm rec-cancelar', text: 'Cancelar', onclick: () => { f.v = valoresRec(g); f.edit = false; f.msg = ''; rec.aviso = ''; pintarRecurrentes(); } }),
+        btnGuardar);
+      btnGuardar.addEventListener('click', () => guardarRec(f));
+      refrescar();
+    }
+    tr.append(acc);
+    const filas = [tr];
+    if (f.msg) filas.push(h('tr', { class: 'adm-msgrow' }, h('td', { colspan: 8 }, mensaje(f.msg, false))));
+    return filas;
+  };
+
+  const eliminarRec = async (f) => {
+    const g = f.srv;
+    const d = await dialogo({
+      titulo: 'Eliminar gasto recurrente',
+      parrafos: ['Vas a eliminar: ' + g.tipo + ' (' + g.concepto + '), ' + mxn.format(g.monto) + ', ' + descRec(g).toLowerCase() + '.', 'Deja de generarse de forma definitiva; los gastos que ya generó se conservan. Si solo quieres pausarlo, inactívalo en Editar. ¿Continuar?'],
+      aceptar: 'Sí, eliminar', cancelar: 'No, conservar', peligro: true,
+    });
+    if (!d.ok) return;
+    const r = await api('DELETE', '/api/admin/recurrentes/' + g.id);
+    if (r.ok || r.status === 404) { rec.filas = rec.filas.filter((x) => x !== f); rec.aviso = ''; pintarRecurrentes(); return; }
+    f.msg = r.datos.error || 'No se pudo eliminar.';
+    pintarRecurrentes();
+  };
+
+  const guardarRec = async (f) => {
+    f.ocupado = true; f.msg = '';
+    const r = await api('PUT', '/api/admin/recurrentes/' + f.srv.id, { datos: { tipo: f.v.tipo, concepto: f.v.concepto, monto: f.v.monto, forma_pago: f.v.forma_pago, activo: f.v.activo, proxima_fecha: f.v.proxima } });
+    f.ocupado = false;
+    if (!r.ok) { f.msg = r.datos.error || 'No se pudo guardar.'; if (r.status === 404) { await cargarRecurrentes(); return; } pintarRecurrentes(); return; }
+    f.srv = r.datos.recurrente; f.v = valoresRec(f.srv); f.edit = false; f.msg = '';
+    rec.aviso = '';
+    pintarRecurrentes();
   };
 
   /* ================================================================ interfaz pública */
 
-  const pintarTodo = () => { pintarRevision(); pintarUsuarios(); pintarMetas(); };
+  const pintarTodo = () => { pintarRevision(); pintarUsuarios(); pintarNomina(); pintarRecurrentes(); };
+
+  /* Lo que muestra la pestaña Datos depende del combo: Metas las maneja page.js; aquí se cargan Usuarios, Nómina y Gastos recurrentes. */
+  const cargarDatos = () => {
+    const v = ($('selDatos') || {}).value;
+    if (v === 'usuarios') cargarUsuarios();
+    else if (v === 'nomina') cargarNomina();
+    else if (v === 'recurrentes') cargarRecurrentes();
+  };
 
   window.Admin = {
-    iniciar(p, nombre) { perfil = p; yo = nombre; activa = null; },
+    iniciar(p, nombre) { perfil = p; yo = nombre; activa = null; nom.cargado = false; rec.cargado = false; },
     detener() {
       perfil = null; yo = null; activa = null;
-      rev.filas = []; usr.filas = []; met.filas = [];
-      ['adm-revision', 'adm-usuarios', 'adm-metas'].forEach((id) => { const e = $(id); if (e) vaciar(e); });
+      rev.filas = []; usr.filas = []; nom.filas = []; rec.filas = [];
+      nom.cargado = false; rec.cargado = false; rec.zona = null; rec.zonaMsg = null;
+      ['adm-revision', 'adm-usuarios', 'adm-nomina', 'adm-recurrentes'].forEach((id) => { const e = $(id); if (e) vaciar(e); });
     },
     puedeSalir() {
       if (perfil === 'admin' && hayCambiosAbiertos()) { avisoSalir(); return false; }
@@ -675,8 +927,7 @@
       if (perfil !== 'admin') return;
       activa = nombre;
       if (nombre === 'revision') cargarRevision(rev.tabla, rev.mes);
-      else if (nombre === 'usuarios') cargarUsuarios();
-      else if (nombre === 'metas') cargarMetas();
+      else if (nombre === 'datos') cargarDatos();
     },
   };
 })();

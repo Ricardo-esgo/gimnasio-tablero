@@ -1,9 +1,9 @@
 """Gastos con el bot de Telegram. Tres caminos, todos sin esperas: el bot responde en cuanto llega el mensaje.
 
-  1. FOTO de un ticket en el chat de operaciones (las fotos del chat de cierres solo se leen como cierres): Claude lee fecha, tienda, total y forma de pago
+  1. FOTO de un ticket en el chat de operaciones (las fotos del chat de cierres solo se leen como cierres; una imagen de otro tema se ignora): Claude lee fecha, tienda, total y forma de pago
      y propone tipo y concepto con lo que ya hay en la base. Se registra de una vez si todo está claro; si no, el bot pregunta SOLO lo que falte
      (monto, tipo, concepto). Sin fecha en el ticket se usa la del mensaje; sin forma de pago, efectivo.
-  2. «@gasto» (solo): formulario corto. Tipo Insumos, efectivo, fecha del mensaje; botones para el concepto («2 x agua», «1 x agua», «papel de baño», «Otro»)
+  2. «@gasto» o «@registrar gasto» (solo): formulario corto. Tipo Insumos, efectivo, fecha del mensaje; botones para el concepto («2 x agua», «1 x agua», «papel de baño», «Otro»)
      y el autor escribe el monto. Estado verde.
   3. «@gasto detalle»: tipo con botones (los de la base), concepto escrito, forma de pago con botones (efectivo, tarjeta, transferencia) y monto escrito.
      Estado verde. (Cualquier otro texto después de «@gasto», como «@gasto 350 zorro efectivo», lo interpreta Claude y se pregunta lo que falte.)
@@ -26,7 +26,7 @@ from lector_tg import grupos as GR
 from .api_kpis import ErrorRed
 from .ejecutor import ErrorLectura
 
-DISPARADOR = re.compile(r"^\s*[@/]gasto(?:@\w+)?\b[\s:,.\-]*(.*)$", re.I | re.S)
+DISPARADOR = re.compile(r"^\s*[@/][\"“”']?(?:registrar\s+(?:un\s+|el\s+)?)?gasto[\"“”']?(?![\w])(?:@\w+)?[\s:,.\-]*(.*)$", re.I | re.S)
 TIPOS_BASE = ("Insumos", "Mercancía", "Nómina", "Renta", "Servicios", "Expansión")
 ORDENES = {"rapido": ("concepto", "monto"), "detalle": ("tipo", "concepto", "pago", "monto"),
            "foto": ("monto", "tipo", "concepto"), "libre": ("monto", "tipo", "concepto")}      # qué se pregunta en cada camino, en este orden
@@ -34,7 +34,7 @@ RAPIDOS = ("2 x agua", "1 x agua", "papel de baño")           # botones de «@g
 OTRO = "Otro"
 RECORDATORIO_MIN = 20
 VENCE_MIN = 40
-QUIETUD_SEG = 4                   # unos segundos para que un mensaje editado o escrito en dos partes termine de llegar
+QUIETUD_SEG = 0                   # el bot contesta en cuanto llega el mensaje (antes esperaba unos segundos por si venía editado o en dos partes)
 MAX_OPCIONES = 8
 DIAS_ATRAS = 90                   # una fecha más vieja que esto se pregunta de nuevo
 VUELTAS_CATALOGO_SEG = 600
@@ -198,6 +198,7 @@ class Gastos:
         self.v = vivo
         self.al, self.chats, self.reglas, self.ejecutor, self.api = vivo.al, vivo.chats, vivo.reglas, vivo.ejecutor, vivo.api
         self._cat = None, None
+        self.pool, self._lecturas = None, {}                    # con `pool` (hilos) las lecturas con Claude no detienen al resto; sin él se hacen en el momento
         self.rapidos = tuple(getattr(vivo, "gasto_rapidos", None) or RAPIDOS)
 
     # ----- catálogo
@@ -210,6 +211,9 @@ class Gastos:
             try:
                 api = self.api.catalogos() or {}
             except ErrorRed:
+                if guardado:                                       # el tablero no contestó: se sigue con lo que ya se tenía y se vuelve a intentar en un minuto
+                    self._cat = (guardado, ahora - datetime.timedelta(seconds=VUELTAS_CATALOGO_SEG - 60))
+                    return guardado
                 api = {}
         tipos = []
         for t in list(api.get("tipos") or []) + list(TIPOS_BASE):
@@ -297,27 +301,41 @@ class Gastos:
                              siguiente=AL.iso(ahora + datetime.timedelta(seconds=REINTENTOS[intentos - 1])), **datos)
         self.v_log(f"Gasto #{m['message_id']}: {motivo}; reintento en {REINTENTOS[intentos - 1]} s (intento {intentos}).")
 
+    def _consulta(self, m, modo, resto, disp, cat, hoy):
+        """Lo que se le pregunta a Claude por un gasto (foto o texto libre) -> respuesta cruda. No toca la base: puede correr en otro hilo."""
+        if m["adjunto"] == "photo":
+            if not hasattr(self.ejecutor, "preguntar"):
+                raise ErrorLectura("este lector no puede leer tickets")
+            return self.ejecutor.preguntar(prompt_ticket(cat, hoy, (disp.group(1) if disp else m["texto"]) or ""),
+                                           [(os.path.basename(m["foto"]), self.al.ruta_foto(m["foto"]))])
+        return self.ejecutor.preguntar(prompt_texto(cat, hoy, resto)) if hasattr(self.ejecutor, "preguntar") else {}
+
     def _arrancar(self, c, m, disp, ahora):
         cat, hoy = self.catalogo(ahora), self._hoy(ahora)
         lec = None
         resto = (disp.group(1) if disp else "").strip() if m["adjunto"] != "photo" else ""
         modo = "foto" if m["adjunto"] == "photo" else "rapido" if not resto else "detalle" if _norm(resto) in ("detalle", "detalles") else "libre"
+        if modo == "foto" and not m["foto"]:
+            self.al.marcar_procesados([m])
+            self.v_log(f"Gasto #{m['message_id']}: la foto no está disponible ({m['foto_error']}); se ignora.")
+            return
         try:
             if modo in ("rapido", "detalle"):
-                lec = validar_lectura({}, cat["tipos"], hoy)                       # el formulario no necesita a Claude
-            elif m["adjunto"] == "photo":
-                if not m["foto"]:
-                    self.al.marcar_procesados([m])
-                    self.v_log(f"Gasto #{m['message_id']}: la foto no está disponible ({m['foto_error']}); se ignora.")
-                    return
-                if not hasattr(self.ejecutor, "preguntar"):
-                    raise ErrorLectura("este lector no puede leer tickets")
-                crudo = self.ejecutor.preguntar(prompt_ticket(cat, hoy, (disp.group(1) if disp else m["texto"]) or ""),
-                                                [(os.path.basename(m["foto"]), self.al.ruta_foto(m["foto"]))])
-                lec = validar_lectura(crudo, cat["tipos"], hoy)
+                lec = validar_lectura({}, cat["tipos"], hoy)                       # el formulario no necesita a Claude: las preguntas salen al instante
             else:
-                lec = validar_lectura(self.ejecutor.preguntar(prompt_texto(cat, hoy, resto)), cat["tipos"], hoy) if hasattr(self.ejecutor, "preguntar") \
-                    else validar_lectura({}, cat["tipos"], hoy)
+                clave = (m["chat_id"], m["message_id"])
+                if self.pool is None:
+                    crudo = self._consulta(m, modo, resto, disp, cat, hoy)
+                else:                                                              # con Claude de por medio: se lee aparte para no frenar las demás conversaciones
+                    f = self._lecturas.get(clave)
+                    if f is None:
+                        self._lecturas[clave] = self.pool.submit(self._consulta, m, modo, resto, disp, cat, hoy)
+                        return
+                    if not f.done():
+                        return
+                    del self._lecturas[clave]
+                    crudo = f.result()
+                lec = validar_lectura(crudo, cat["tipos"], hoy)
         except ErrorLectura as e:
             self._fallo_lectura(m, ahora, str(e) or "Claude no respondió")
             return

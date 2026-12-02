@@ -80,7 +80,8 @@
 @media print {
   .fg-tabs { display: none; }
   .fg-tab.is-off { display: flex; }
-  #tab-metas { break-before: page; }
+  #tab-datos { break-before: page; }
+  .fg-sub.is-off { display: flex; }
   .fg-btn, .fg-form, }
 
 .fg { gap: var(--cds-gap-md); }
@@ -181,7 +182,7 @@
 .fg-filters--seg { margin-bottom: var(--cds-gap-md); }
 .fg-pago-otros { margin: var(--cds-gap-sm) 0 0; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; }
 
-/* Pantallas de administración (Revisión, Usuarios, Metas) */
+/* ---------- Revisión y Datos (Metas, Usuarios, Nómina, Gastos recurrentes) ---------- */
 .adm-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--cds-gap-md); margin-bottom: var(--cds-gap-md); }
 .adm-der { margin-left: auto; text-decoration: none; display: inline-block; }
 .adm-tabla td, .adm-tabla th { vertical-align: middle; }
@@ -235,8 +236,8 @@
 .adm-grid { --adm-fila: 35px; max-height: calc(var(--adm-fila) * 20 + 50px); overflow: auto; scroll-padding: 40px 0; }
 .adm-grid thead th { position: sticky; top: 0; z-index: 2; background: var(--color-panel); box-shadow: inset 0 -1px 0 var(--color-border-line); border-bottom: 0; }
 .adm-grid tfoot th, .adm-grid tfoot td { position: sticky; bottom: 0; z-index: 2; background: var(--color-panel); box-shadow: inset 0 1px 0 var(--color-border-line); }
-.fg-dialog { border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); background: var(--color-panel); color: var(--color-fg); padding: var(--cds-pad-lg); width: min(92vw, 460px); box-shadow: var(--cds-shadow-popover); }
-.fg-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+.fg-dialog { border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); background: var(--fg-dialog-bg, #ffffff); color: var(--color-fg); padding: var(--cds-pad-lg); width: min(92vw, 460px); box-shadow: var(--cds-shadow-popover); }
+.fg-dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .adm-dlg-form { display: flex; flex-direction: column; gap: var(--cds-gap-sm); }
 .adm-dlg-lista { margin: 0; padding-left: 20px; font-size: var(--cds-font-size-body); display: flex; flex-direction: column; gap: 4px; }
 .adm-dlg-lbl { display: flex; flex-direction: column; gap: 3px; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
@@ -251,3 +252,46 @@
 
 .adm-nota { margin: 0; font-size: var(--cds-font-size-body); color: var(--color-fg-muted); align-self: center; }
 #err-tabla-datos td { white-space: normal; vertical-align: top; }
+
+/* ---------- Ambientes: PRODUCCIÓN = tema oscuro (fondo negro semitransparente); QA = tema claro de siempre, con aviso de QA ---------- */
+.fg-amb { margin-right: var(--cds-gap-lg); }
+.fg-amb[hidden] { display: none; }
+.fg.amb-prod { --color-fg: #ececec; --color-fg-muted: #a9a9a9; --color-bg: #121212; --color-panel: rgba(255, 255, 255, 0.07); --color-border-line: rgba(255, 255, 255, 0.22);
+  --cds-text-secondary: #b8b8b8; --cds-chart-grid: rgba(255, 255, 255, 0.14); --cds-chart-axis: #8c8c8c; --cds-surface-popover: #262626; --cds-border: rgba(255, 255, 255, 0.28);
+  color-scheme: dark; background: rgba(0, 0, 0, 0.88); box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.88); clip-path: inset(-100vmax); }
+/* QA: tema claro siempre, aunque el sistema operativo esté en modo oscuro. */
+.fg.amb-qa { --color-fg: #191919; --color-fg-muted: #666666; --color-bg: #f4f4f2; --color-panel: #ffffff; --color-border-line: #e2e2e0;
+  --cds-text-secondary: #666666; --cds-chart-grid: #e7e7e7; --cds-chart-axis: #c2c2c2; --cds-surface-popover: #ffffff; --cds-border: #d6d6d4;
+  color-scheme: light; background: #f4f4f2; box-shadow: 0 0 0 100vmax #f4f4f2; clip-path: inset(-100vmax); }
+/* Etiqueta de QA/versión: ámbar oscuro para que se lea sobre el tema claro. */
+.fg.amb-qa .fg-amb { color: #a85a00; font-weight: var(--cds-font-weight-medium); }
+
+/* Tema oscuro (producción): combos con la lista desplegable en negro semitransparente, no en blanco. */
+.fg.amb-prod select, .fg.amb-prod .dash-select, .fg.amb-prod input, .fg.amb-prod dialog { color-scheme: dark; }
+.fg.amb-prod select option, .fg.amb-prod select optgroup { background-color: rgba(8, 8, 8, 0.92); color: var(--color-fg); }
+
+/* Tema oscuro: encabezados de columna y filas de totales más legibles (10 puntos menos de transparencia y negritas). */
+.fg.amb-prod { --fg-cab-bg: rgba(52, 52, 52, 0.93); }
+.fg.amb-prod table thead th, .fg.amb-prod table tfoot th, .fg.amb-prod table tfoot td { background: var(--fg-cab-bg); font-weight: 700; }
+.fg.amb-prod table tr.is-total th, .fg.amb-prod table tr.is-total td, .fg.amb-prod table tr.is-grupo th { font-weight: 700; }
+
+
+
+/* ---------- Datos (Metas, Usuarios, Nómina, Gastos recurrentes) y Meta del mes ---------- */
+.fg-sub { display: flex; flex-direction: column; gap: var(--cds-gap-lg); }
+.fg-sub.is-off { display: none; }
+.fg-filters--datos { grid-template-columns: minmax(0, 1fr); max-width: 280px; }
+.fg-chart--grande { min-height: 300px; }
+.fg-chart--chica { min-height: 120px; }
+.adm-in--sel { min-width: 6em; }
+.fg-sw--abierto { border: 1.5px dotted currentColor; }
+.fg-swline--dot { border-top-style: dotted; border-top-width: 3px; }
+.fg-card--grafico-primero { display: flex; flex-direction: column; gap: var(--cds-gap-sm); }
+.fg-card--grafico-primero .fg-cap { margin: 0; }
+.fg-chart--chica { min-height: 90px; }
+
+/* Tema oscuro: botón principal oscuro (relleno claro translúcido y borde claro) y cuadros modales casi opacos, para que se lean sin mezclarse con lo que tienen detrás. */
+.fg.amb-prod { --fg-dialog-bg: rgba(24, 24, 24, 0.98); }
+.fg.amb-prod .fg-btn--pri { background: rgba(255, 255, 255, 0.14); color: var(--color-fg); border-color: rgba(255, 255, 255, 0.55); font-weight: 600; }
+.fg.amb-prod .fg-btn--pri:hover:not(:disabled) { background: rgba(255, 255, 255, 0.24); opacity: 1; }
+.fg.amb-prod .fg-dialog { border-color: rgba(255, 255, 255, 0.35); }

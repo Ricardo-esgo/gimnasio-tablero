@@ -922,6 +922,26 @@ class RecordatoriosEnVivo(VivoPruebas):
         salidas = self.al.salidas_pendientes()
         self.assertEqual([s["alias"] for s in salidas], ["cierres"])
 
+    def test_con_recordar_apagado_no_se_manda_ningun_recordatorio(self):
+        """RECORDATORIOS_AUTOMATICOS=false -> Vivo(recordar=False): ni a las 23:00 ni a las 23:30 sale nada; con true (la prueba de arriba) sí."""
+        self.al.con.execute("UPDATE mensajes SET procesado=1")
+        v = self.vivo(LecturaFalsa(lectura_r03("2026-11-03")), recordar=False)
+        self.assertIsNone(v.recordatorios)
+        for hora, minuto in ((5, 0), (5, 30)):
+            self.ahora = datetime.datetime(2026, 11, 4, hora, minuto, tzinfo=datetime.timezone.utc)
+            v.ciclo()
+        self.assertEqual(self.al.salidas_pendientes(), [])
+
+    def test_variable_recordatorios_automaticos(self):
+        self.assertTrue(VI.recordatorios_activos({}))                                               # por omisión: encendidos
+        self.assertTrue(VI.recordatorios_activos({"RECORDATORIOS_AUTOMATICOS": ""}))
+        self.assertTrue(VI.recordatorios_activos({"RECORDATORIOS_AUTOMATICOS": "true"}))
+        self.assertTrue(VI.recordatorios_activos({"RECORDATORIOS_AUTOMATICOS": "algo raro"}))      # lo que no se entiende = valor por omisión
+        for apagado in ("false", "False", "no", "0"):
+            self.assertFalse(VI.recordatorios_activos({"RECORDATORIOS_AUTOMATICOS": apagado}), apagado)
+        self.assertFalse(VI.recordatorios_activos({"IA_RECORDATORIOS": "no"}))                      # nombre anterior: sigue funcionando
+        self.assertTrue(VI.recordatorios_activos({"IA_RECORDATORIOS": "si", "RECORDATORIOS_AUTOMATICOS": "true"}))
+
     def test_fotos_que_se_estan_leyendo_cuentan_como_recibidas(self):
         self.ahora = datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)            # 23:00; las fotos de las 22:10 siguen pendientes (error)
         v = self.vivo(EjecutorQueFalla())
@@ -1798,6 +1818,190 @@ class NotasDeVoz(GastosEnVivo):
         v.ciclo()
         self.assertFalse(v.voz_pendiente(self.al.mensaje(-2, 1)))
         self.assertEqual(self.salidas(), [])
+
+
+class Disparadores(unittest.TestCase):
+    def test_arroba_gasto_y_arroba_registrar_gasto_abren_el_formulario(self):
+        from lector_ia import gastos as GA
+        for t, resto in [("@gasto", ""), ("@gasto detalle", "detalle"), ("/gasto@MiBot 350 zorro", "350 zorro"), ('@"registrar gasto"', ""),
+                         ("@registrar gasto 100", "100"), ("@“registrar gasto” detalle", "detalle"), ("  @GASTO", "")]:
+            m = GA.DISPARADOR.match(t)
+            self.assertIsNotNone(m, t)
+            self.assertEqual(m.group(1).strip(), resto, t)
+        for t in ("gasto", "@gastos", "registrar gasto", "@ gasto", "el @gasto de hoy"):
+            self.assertIsNone(GA.DISPARADOR.match(t), t)
+
+    def test_por_voz_tambien_se_dice_registrar_gasto(self):
+        from lector_ia import voz as VZ
+        self.assertEqual(VZ.con_disparador("Registrar gasto."), "@gasto")
+        self.assertEqual(VZ.con_disparador("registrar un gasto, agua"), "@gasto agua")
+        self.assertEqual(VZ.con_disparador("arroba, gasto"), "@gasto")
+        self.assertEqual(VZ.con_disparador("hay que registrar los gastos"), "hay que registrar los gastos")
+
+
+class Clasificador:
+    """Dice de qué trata cada imagen: lo programado, en orden (la última respuesta se repite)."""
+    def __init__(self, *respuestas):
+        self.resp, self.llamadas = list(respuestas), []
+
+    def preguntar(self, prompt, fotos=()):
+        self.llamadas.append([n for n, _ in fotos])
+        r = self.resp.pop(0) if len(self.resp) > 1 else self.resp[0]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+class ImagenesAlLlegar(GastosEnVivo):
+    """Chat de cierres (-1): solo valen las imágenes de cierres, y el reporte se lee a los 60 s de llegar la última. Chat de operaciones (-2): solo gastos."""
+
+    def vivo_img(self, clasificador, ejecutor=None):
+        return VI.Vivo(self.al, self.CHATS, self.reglas, ejecutor or EjecutorGasto(ticket()), self.cache, "sombra", None, reloj=lambda: self.ahora,
+                       recordar=False, gastos=True, espera_seg=60, clasificador=clasificador)
+
+    def resolver(self, v):
+        """Deja que termine lo que Claude está clasificando y aplica el resultado."""
+        for f in list(v.imagenes._vuelo.values()):
+            f.exception()
+        v.ciclo_imagenes(self.ahora)
+
+    def clase(self, n, chat=-1):
+        return self.al.mensaje(chat, n)["clase"]
+
+    def test_imagen_de_gasto_en_el_chat_de_cierres_se_ignora_sin_contestar(self):
+        v = self.vivo_img(Clasificador({"tipo": "gasto", "seguridad": "alta"}))
+        n = self.msg(foto="t.jpg", chat=-1)
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.assertEqual((self.clase(n), self.al.mensaje(-1, n)["procesado"]), ("gasto", 1))
+        self.assertEqual(self.salidas(), [])
+
+    def test_imagen_de_otro_tema_se_ignora(self):
+        v = self.vivo_img(Clasificador({"tipo": "otra", "seguridad": "media"}))
+        n = self.msg(foto="selfie.jpg", chat=-1)
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.assertEqual((self.clase(n), self.al.mensaje(-1, n)["procesado"]), ("otra", 1))
+
+    def test_imagen_de_cierre_sigue_su_camino_y_se_lee_al_minuto_de_llegar(self):
+        v = self.vivo_img(Clasificador({"tipo": "cierre", "seguridad": "alta"}))
+        n = self.msg(foto="s.jpg", chat=-1)
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.assertEqual((self.clase(n), self.al.mensaje(-1, n)["procesado"]), ("cierre", 0))
+        llegada = self.ahora
+        self.ahora = llegada + datetime.timedelta(seconds=45)
+        self.assertEqual(v.reportes_listos(self.ahora), [], "todavía no pasa el minuto desde que llegó la imagen")
+        self.ahora = llegada + datetime.timedelta(seconds=61)
+        (listo,) = v.reportes_listos(self.ahora)
+        self.assertEqual([m["message_id"] for m in listo[1]["mensajes"]], [n])
+
+    def test_el_minuto_cuenta_desde_la_llegada_no_desde_que_termina_el_analisis(self):
+        v = self.vivo_img(Clasificador({"tipo": "cierre", "seguridad": "alta"}))
+        n = self.msg(foto="s.jpg", chat=-1)
+        llegada = self.ahora
+        self.ahora = llegada + datetime.timedelta(seconds=50)          # Claude tardó en contestar
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.ahora = llegada + datetime.timedelta(seconds=61)
+        self.assertEqual(len(v.reportes_listos(self.ahora)), 1, "a los 61 s de LLEGAR ya se atiende, aunque el análisis acabó a los 50")
+
+    def test_el_reporte_espera_a_que_se_clasifiquen_todas_sus_imagenes(self):
+        v = self.vivo_img(Clasificador({"tipo": "cierre", "seguridad": "alta"}))
+        self.msg(foto="s.jpg", chat=-1)
+        self.ahora += datetime.timedelta(seconds=90)
+        self.assertEqual(v.reportes_listos(self.ahora), [], "aún sin clasificar")
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.assertEqual(len(v.reportes_listos(self.ahora)), 1)
+
+    def test_ante_la_duda_o_si_claude_falla_la_imagen_pasa_como_cierre(self):
+        v = self.vivo_img(Clasificador({"tipo": "otra", "seguridad": "baja"}))
+        a = self.msg(foto="a.jpg", chat=-1)
+        v.ciclo_imagenes(self.ahora)
+        self.resolver(v)
+        self.assertEqual(self.clase(a), "cierre")
+        v2 = self.vivo_img(Clasificador(ErrorLectura("no responde")))
+        b = self.msg(foto="b.jpg", chat=-1)
+        for _ in range(3):
+            v2.ciclo_imagenes(self.ahora)
+            self.resolver(v2)
+        self.assertEqual((self.clase(b), self.al.mensaje(-1, b)["procesado"]), ("cierre", 0))
+
+    def test_en_operaciones_no_hay_clasificacion_aparte_y_un_cierre_se_ignora(self):
+        clas = Clasificador({"tipo": "cierre", "seguridad": "alta"})
+        v = self.vivo_img(clas, EjecutorGasto({"es_gasto": False}))
+        n = self.msg(foto="cierre.jpg", chat=-2)
+        v.ciclo_imagenes(self.ahora)
+        v.ciclo()
+        self.assertEqual(clas.llamadas, [], "el chat de operaciones no usa el clasificador de cierres")
+        self.assertEqual(self.al.mensaje(-2, n)["procesado"], 1)
+        self.assertEqual(self.salidas(), [])
+
+    def test_en_operaciones_el_ticket_se_procesa_al_instante(self):
+        v = self.vivo_img(Clasificador({"tipo": "gasto", "seguridad": "alta"}), EjecutorGasto(ticket()))
+        self.msg(foto="t.jpg", chat=-2)
+        v.ciclo()                                                       # sin avanzar el reloj: no hay esperas
+        self.assertEqual(len(self.sombra(v)), 1)
+
+
+class GastosSinEsperas(GastosEnVivo):
+    def test_arroba_gasto_se_contesta_en_la_misma_vuelta(self):
+        v = self.vivo(EjecutorGasto({}))
+        self.msg("@gasto")
+        v.ciclo()                                                       # el mismo segundo en que llegó
+        self.assertEqual(len(self.salidas()), 1)
+        self.assertEqual(self.botones(), ["2 x agua", "1 x agua", "papel de baño", "Otro"])
+
+    def test_arroba_registrar_gasto_entre_comillas_tambien(self):
+        v = self.vivo(EjecutorGasto({}))
+        self.msg('@"registrar gasto"')
+        v.ciclo()
+        self.assertEqual(len(self.salidas()), 1)
+
+    def test_cada_respuesta_trae_la_siguiente_pregunta_de_inmediato(self):
+        v = self.vivo(EjecutorGasto({}))
+        self.msg("@gasto")
+        v.ciclo()
+        self.pulsar_ya(v, "1 x agua")
+        self.assertIn("¿de cuánto", self.salidas()[-1]["texto"])
+        self.enviar_pendientes()
+        self.ahora += datetime.timedelta(seconds=2)
+        self.msg("85", responde_a=900)
+        v.ciclo()                                                       # sin esperar a que «termine de escribir»
+        (fila,) = self.sombra(v)
+        self.assertEqual(fila["registros"][0]["efectivo"], 85)
+
+    def pulsar_ya(self, v, etiqueta, uid=7, chat=-2):
+        self.enviar_pendientes()
+        s = [x for x in self.salidas() if x["botones"]][-1]
+        dato = next(b[1] for fila in json.loads(s["botones"]) for b in fila if b[0] == etiqueta)
+        self.al.guardar_pulsacion(chat, s["message_id_enviado"], dato, etiqueta, uid)
+        v.ciclo()
+
+    def test_con_hilos_la_lectura_con_claude_no_frena_las_otras_conversaciones(self):
+        import concurrent.futures
+        import threading
+        suelta = threading.Event()
+
+        class Lento(EjecutorGasto):
+            def preguntar(self, prompt, fotos=()):
+                suelta.wait(5)
+                return super().preguntar(prompt, fotos)
+        v = self.vivo(Lento(ticket()))
+        v.gastos.pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(lambda: (suelta.set(), v.gastos.pool.shutdown(wait=True)))
+        self.msg(foto="t.jpg")                                          # ticket: Claude tarda
+        v.ciclo()
+        self.msg("@gasto", uid=8)                                       # otra persona abre el formulario rápido mientras tanto
+        v.ciclo()
+        self.assertEqual(len(self.salidas()), 1, "el formulario rápido ya contestó aunque el ticket sigue leyéndose")
+        self.assertEqual(self.sombra(v), [])
+        suelta.set()
+        for f in list(v.gastos._lecturas.values()):
+            f.exception()
+        v.ciclo()
+        self.assertEqual(len(self.sombra(v)), 1, "y al terminar la lectura el ticket se registra")
 
 
 if __name__ == "__main__":

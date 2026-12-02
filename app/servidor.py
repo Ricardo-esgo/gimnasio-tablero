@@ -15,10 +15,16 @@ Solo usa la biblioteca estándar de Python y openpyxl. Variables de entorno:
   API_TOKEN_LECTURA    clave opcional para consultar por la API sin poder escribir
   RESPALDO_HORAS       cada cuántas horas se respalda la base y se genera un Excel (por defecto 24; 0 = no)
   RESPALDOS_CONSERVAR  cuántos respaldos guardar de cada tipo (por defecto 14)
+  AMBIENTE             "produccion" (por omisión) o "qa": en QA la pantalla usa el tema claro y muestra la etiqueta de versión
+  VERSION_IMAGEN       versión de la imagen (la fija el Dockerfile con el sha del commit); sin ella, QA muestra solo «QA :»
+  PAGOS_AUTOMATICOS    "true" (por omisión) o "false": nómina, bonos y gastos recurrentes generados solos cada día ("false" lo apaga; no hace falta definirla)
+  PAGOS_HORA           hora local a la que corre el proceso diario de pagos (por omisión 6 = 6:00)
+  PAGOS_FORMA_NOMINA   cómo se registra la nómina y el bono: "efectivo" (por omisión) o "electronico"
 
 Quién puede qué:
-  - Cualquier usuario activo ve el tablero.
-  - Solo perfil admin usa /api/admin/* (Revisión, Usuarios, Excel de respaldo).
+  - Perfil invitado: solo «Meta del mes» (el servidor le entrega únicamente los datos que ese tablero necesita).
+  - Perfil user: «Meta del mes» e «Indicadores».
+  - Solo perfil admin usa /api/admin/* (Revisión, Datos: metas, usuarios, nómina y gastos recurrentes, Excel de respaldo).
   - La API /api/v1/* solo AGREGA registros nuevos (y consulta). No modifica ni borra: eso se hace en la pantalla.
 """
 import base64
@@ -44,6 +50,7 @@ import errores_tablero
 import exportar
 import monitor
 import kpis
+import pagos
 import config as CF
 import secretos
 
@@ -63,6 +70,12 @@ TOKEN_LECTURA = CF.texto("API_TOKEN_LECTURA")
 RESPALDO_HORAS = CF.numero("RESPALDO_HORAS", 24.0)
 RESPALDOS_CONSERVAR = CF.numero("RESPALDOS_CONSERVAR", 14, tipo=int)
 CARPETA_RESPALDOS = str(Path(DB_DIR) / "respaldos")
+_amb = CF.texto("AMBIENTE", "").lower() or CF.texto("TG_AMBIENTE", "produccion").lower()
+ES_QA = _amb == "qa"
+VERSION_IMAGEN = CF.texto("VERSION_IMAGEN")
+PAGOS_AUTOMATICOS = CF.si("PAGOS_AUTOMATICOS", True)
+PAGOS_HORA = CF.numero("PAGOS_HORA", 6.0)
+PAGOS_FORMA_NOMINA = "electronico" if CF.texto("PAGOS_FORMA_NOMINA", "efectivo").lower().startswith("electr") else "efectivo"
 WEB = Path(__file__).parent / "web"
 COOKIE = CF.texto("COOKIE_NOMBRE", "sesion_gimnasio")   # distinto en cada instalación que comparta servidor (las cookies no distinguen puertos)
 MAX_ADMIN = 20_000
@@ -228,6 +241,8 @@ class Manejador(BaseHTTPRequestHandler):
             if metodo == "GET" or self.command == "HEAD":
                 if ruta == "/salud":
                     return self._json(200, {"ok": True})
+                if ruta == "/api/ambiente":
+                    return self._json(200, self._ambiente())
                 if ruta == "/api/sesion":
                     return self._sesion_actual()
                 if ruta == "/api/datos":
@@ -250,6 +265,11 @@ class Manejador(BaseHTTPRequestHandler):
                 pass
 
     # --- sesión y tablero ---
+    @staticmethod
+    def _ambiente():
+        """Público (lo necesita la pantalla de entrada para elegir el tema): si es QA y qué versión de la imagen corre."""
+        return {"qa": ES_QA, "version": VERSION_IMAGEN}
+
     def _sesion_actual(self):
         con = self._con(True)
         try:
@@ -258,7 +278,7 @@ class Manejador(BaseHTTPRequestHandler):
             con.close()
         if not u:
             return self._json(401, {"error": "sin sesión"})
-        return self._json(200, {"usuario": u["user"], "perfil": u["perfil"]})
+        return self._json(200, {"usuario": u["user"], "perfil": u["perfil"], "ambiente": self._ambiente()})
 
     def _login(self):
         ip, ahora = self._ip(), time.time()
@@ -281,7 +301,7 @@ class Manejador(BaseHTTPRequestHandler):
         with _candado:
             _fallos.pop(ip, None)
         log(f"login correcto: {u['user']} ({u['perfil']})")
-        return self._json(200, {"usuario": u["user"], "perfil": u["perfil"]},
+        return self._json(200, {"usuario": u["user"], "perfil": u["perfil"], "ambiente": self._ambiente()},
                           self._set_cookie(crear_token(u["user"]), int(SESION_SEG)))
 
     def _datos(self):
@@ -293,6 +313,8 @@ class Manejador(BaseHTTPRequestHandler):
             todo = kpis.leer_todo(con)
         finally:
             con.close()
+        if u["perfil"] == "invitado":
+            todo = kpis.para_invitado(todo)
         todo.update({"archivo": DB_FILE, "leido_en": time.strftime("%Y-%m-%dT%H:%M:%S"), "advertencia": None, "perfil": u["perfil"]})
         self._json(200, todo)
 
@@ -340,6 +362,32 @@ class Manejador(BaseHTTPRequestHandler):
                     return self._json(200, {"marcados": n})
                 if sub == "usuarios" and metodo == "GET":
                     return self._json(200, {"usuarios": D.listar_usuarios(con), "yo": u["user"]})
+                if sub == "nomina" and metodo == "GET":
+                    return self._json(200, {"usuarios": D.listar_nomina(con)})
+                mn = re.fullmatch(r"nomina/(.+)", sub)
+                if mn and metodo == "PUT":
+                    cuerpo, err = self._cuerpo(MAX_ADMIN)
+                    if err:
+                        return self._json(err[0], {"error": err[1]})
+                    if not isinstance(cuerpo, dict) or not isinstance(cuerpo.get("datos"), dict):
+                        return self._json(400, {"error": "falta 'datos'"})
+                    return self._json(200, {"usuario": D.guardar_nomina(con, unquote(mn.group(1)), cuerpo["datos"], u["user"])})
+                if sub == "recurrentes" and metodo == "GET":
+                    return self._json(200, {"recurrentes": D.listar_recurrentes(con)})
+                mr = re.fullmatch(r"recurrentes(?:/(\d+))?", sub)
+                if mr and metodo in ("POST", "PUT"):
+                    cuerpo, err = self._cuerpo(MAX_ADMIN)
+                    if err:
+                        return self._json(err[0], {"error": err[1]})
+                    if not isinstance(cuerpo, dict) or not isinstance(cuerpo.get("datos"), dict):
+                        return self._json(400, {"error": "falta 'datos'"})
+                    if (metodo == "PUT") != (mr.group(1) is not None):
+                        return self._json(405, {"error": "método no permitido"})
+                    res = D.guardar_recurrente(con, int(mr.group(1)) if mr.group(1) else None, cuerpo["datos"], u["user"])
+                    return self._json(200 if mr.group(1) else 201, {"recurrente": res})
+                if mr and mr.group(1) and metodo == "DELETE":
+                    D.borrar_recurrente(con, int(mr.group(1)), u["user"])
+                    return self._json(200, {"ok": True})
                 if sub == "metas" and metodo == "GET":
                     return self._json(200, {"metas": D.listar_metas(con)})
                 mm = re.fullmatch(r"metas/([^/]+)", sub)
@@ -350,6 +398,9 @@ class Manejador(BaseHTTPRequestHandler):
                     if not isinstance(cuerpo, dict) or not isinstance(cuerpo.get("datos"), dict):
                         return self._json(400, {"error": "falta 'datos'"})
                     return self._json(200, {"meta": D.guardar_meta(con, unquote(mm.group(1)), cuerpo["datos"], u["user"])})
+                if mm and metodo == "DELETE":
+                    D.borrar_meta(con, unquote(mm.group(1)), u["user"])
+                    return self._json(200, {"ok": True})
                 if m:
                     return self._admin_registro(con, u, metodo, m.group(1), m.group(2))
                 mu = re.fullmatch(r"usuarios(?:/(.+))?", sub)
@@ -606,6 +657,14 @@ def main():
         except Exception as e:
             log(f"AVISO: no se pudo respaldar al arrancar: {type(e).__name__}: {e}")
         threading.Thread(target=_hilo_respaldos, daemon=True).start()
+    if CF.texto("SERVICIO", "tablero") == "tablero":
+        if PAGOS_AUTOMATICOS:
+            pagos.iniciar(RUTA_DB, str(Path(DB_DIR) / "telegram"), CF.texto("TG_ALERTAS_ALIAS", "operaciones"), PAGOS_HORA, PAGOS_FORMA_NOMINA, log)
+            log(f"Pagos automáticos: activos (corren al arrancar y todos los días a las {int(PAGOS_HORA):02d}:{int(round((PAGOS_HORA % 1) * 60)):02d}).")
+        else:
+            log("Pagos automáticos: APAGADOS (PAGOS_AUTOMATICOS=false). No se generan nómina, bonos ni gastos recurrentes.")
+    if ES_QA:
+        log(f"Ambiente QA{' · versión ' + VERSION_IMAGEN if VERSION_IMAGEN else ' (versión de la imagen desconocida)'}.")
     monitor.iniciar(os.environ, salud_base, log)
     log(f"Escuchando en el puerto {PORT}")
     Servidor(("0.0.0.0", PORT), Manejador).serve_forever()

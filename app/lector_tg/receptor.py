@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 
@@ -53,14 +54,18 @@ class Politica:
 
 
 class Receptor:
-    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=3.1, politica=None, reglas=None,
-                 simular_lectura=False):
+    def __init__(self, api, almacen, chats, zona, dormir=time.sleep, reloj=time.monotonic, espacio_envios=1.05, politica=None, reglas=None,
+                 simular_lectura=False, maximo_por_minuto=18):
         self.api, self.al, self.chats, self.zona = api, almacen, chats, zona
         self.pol = politica or Politica()
         self.reglas = reglas or GR.Reglas(zona)
         self.simular_lectura = simular_lectura               # solo QA: finge que la lectura con Claude está viva para probar los avisos
         self.dormir, self.reloj, self.espacio = dormir, reloj, espacio_envios
         self._ultimo_envio = {}
+        self._recientes = {}                                 # chat -> cuándo se mandaron sus últimos mensajes (Telegram permite unos 20 por minuto por grupo)
+        self.maximo_por_minuto = maximo_por_minuto
+        self._candado_envio = threading.Lock()               # un solo envío a la vez (el hilo de salida y el de mantenimiento comparten el límite)
+        self._emisor = None                                  # el hilo que vacía la cola de salida; mientras corre, `ciclo` ya no la vacía
 
     # ---------- recibir
     def _datos(self, msg, update_id, es_edicion):
@@ -170,23 +175,53 @@ class Receptor:
         if lote:
             self.al.guardar_ultimo_update(max(u["update_id"] for u in lote))
         self.reintentar_fotos()
-        self.vaciar_salida()
+        if self._emisor is None:
+            self.vaciar_salida()
         return len(lote)
 
-    def vaciar_salida(self, limite=5):
-        """Escribe lo que la lectura pidió (avisos, preguntas) en el chat que corresponda a cada alias. Un fallo no detiene la recepción."""
-        for s in self.al.salidas_pendientes(limite):
+    def vaciar_salida(self, limite=5, almacen=None):
+        """Escribe lo que la lectura pidió (avisos, preguntas) en el chat que corresponda a cada alias. Un fallo no detiene la recepción.
+        Devuelve cuántos mensajes salieron (o fallaron). `almacen`: la conexión del hilo que lo llama (cada hilo usa la suya)."""
+        al = almacen or self.al
+        hechos = 0
+        for s in al.salidas_pendientes(limite):
+            hechos += 1
             chat = next((i for i, c in self.chats.items() if c["alias"] == s["alias"]), None)
             if chat is None:
-                self.al.marcar_salida(s["id"], error=f"no hay un chat con alias «{s['alias']}» en TG_CHATS")
+                al.marcar_salida(s["id"], error=f"no hay un chat con alias «{s['alias']}» en TG_CHATS")
                 continue
             try:
                 botones = json.loads(s["botones"]) if s.get("botones") else None
-                r = self.enviar(chat, s["texto"], s["responde_a"], tuple(json.loads(s["mencionar"])) if s["mencionar"] else None, *([botones] if botones else []))
-                self.al.marcar_salida(s["id"], message_id=(r or {}).get("message_id"))
+                r = self.enviar(chat, s["texto"], s["responde_a"], tuple(json.loads(s["mencionar"])) if s["mencionar"] else None, *([botones] if botones else []),
+                                **({"almacen": al} if al is not self.al else {}))
+                al.marcar_salida(s["id"], message_id=(r or {}).get("message_id"))
             except ErrorTelegram as e:
                 log(f"AVISO: no se pudo enviar un mensaje a «{s['alias']}»: {e}")
-                self.al.marcar_salida(s["id"], error=str(e))
+                al.marcar_salida(s["id"], error=str(e))
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                log(f"AVISO: sin conexión para enviar a «{s['alias']}» ({type(e).__name__}: {e}); se reintenta.")
+                break                                            # el mensaje sigue en la cola; se intenta de nuevo en la siguiente vuelta
+        return hechos
+
+    def iniciar_emisor(self, parar=lambda: False, pausa=0.25):
+        """Arranca el hilo que escribe en los chats lo que la lectura va dejando en la cola de salida, sin esperar a que termine la
+        consulta larga a Telegram (hasta 30 s): una pregunta del bot sale en una fracción de segundo."""
+        if self._emisor is not None:
+            return self._emisor
+        carpeta, fotos = self.al.carpeta, self.al.raiz_fotos
+
+        def vuelta():
+            propio = AL.Almacen(carpeta, fotos)                  # SQLite no comparte conexiones entre hilos: este hilo abre la suya
+            while not parar():
+                try:
+                    if not self.vaciar_salida(almacen=propio):
+                        time.sleep(pausa)
+                except Exception as e:                           # el hilo de salida nunca se cae
+                    log(f"ERROR al enviar mensajes pendientes ({type(e).__name__}: {e})")
+                    time.sleep(1)
+        self._emisor = threading.Thread(target=vuelta, name="emisor", daemon=True)
+        self._emisor.start()
+        return self._emisor
 
     def reintentar_fotos(self):
         for m in self.al.fotos_sin_descargar():
@@ -196,24 +231,37 @@ class Receptor:
                 self.al.poner_foto(m["chat_id"], m["message_id"], d["foto"], d["foto_error"])
 
     # ---------- escribir
-    def enviar(self, chat_id, texto, responder_a=None, mencionar=None, botones=None):
-        """Escribe en un chat permitido, respetando unos 20 mensajes por minuto por grupo."""
+    def _esperar_turno(self, chat_id):
+        """Cuánto hay que esperar para escribir en ese chat sin pasar del ritmo que acepta Telegram: un mensaje cada ~1 s y unos 18 por minuto.
+        Una ráfaga corta sale sin demora; el primer mensaje tras un rato de silencio sale al instante."""
+        ahora = self.reloj()
+        recientes = [t for t in self._recientes.get(chat_id, []) if ahora - t < 60]
+        self._recientes[chat_id] = recientes
+        falta = self._ultimo_envio.get(chat_id, -1e9) + self.espacio - ahora
+        if len(recientes) >= self.maximo_por_minuto:
+            falta = max(falta, recientes[0] + 60 - ahora)
+        return falta
+
+    def enviar(self, chat_id, texto, responder_a=None, mencionar=None, botones=None, almacen=None):
+        """Escribe en un chat permitido, respetando el ritmo que acepta Telegram (ver `_esperar_turno`)."""
         if chat_id not in self.chats:
             raise ValueError(f"El chat {chat_id} no está en la lista permitida; no se le escribe.")
-        falta = self._ultimo_envio.get(chat_id, -1e9) + self.espacio - self.reloj()
-        if falta > 0:
-            self.dormir(falta)
-        for intento in range(3):
-            try:
-                r = self.api.enviar(chat_id, texto, responder_a, mencionar, *([botones] if botones else []))
-                break
-            except ErrorTelegram as e:
-                if e.codigo == 429 and intento < 2:
-                    self.dormir((e.reintentar_en or 5) + 1)
-                    continue
-                raise
-        self._ultimo_envio[chat_id] = self.reloj()
-        self.al.registrar_envio(chat_id, r.get("message_id"), responder_a, texto)
+        with self._candado_envio:
+            falta = self._esperar_turno(chat_id)
+            if falta > 0:
+                self.dormir(falta)
+            for intento in range(3):
+                try:
+                    r = self.api.enviar(chat_id, texto, responder_a, mencionar, *([botones] if botones else []))
+                    break
+                except ErrorTelegram as e:
+                    if e.codigo == 429 and intento < 2:
+                        self.dormir((e.reintentar_en or 5) + 1)
+                        continue
+                    raise
+            self._ultimo_envio[chat_id] = self.reloj()
+            self._recientes.setdefault(chat_id, []).append(self._ultimo_envio[chat_id])
+        (almacen or self.al).registrar_envio(chat_id, r.get("message_id"), responder_a, texto)
         return r
 
     # ---------- vida del servicio
@@ -315,6 +363,7 @@ class Receptor:
             log("AVISO: TG_CHATS está vacío; solo se registran los chats que escriban al bot para que puedas configurarlos.")
         espera, ultimo_mant = 1, 0
         monitor.iniciar(os.environ, salud, log, parar=parar)
+        self.iniciar_emisor(parar)
         while not parar():
             try:
                 self.ciclo()
@@ -370,8 +419,9 @@ def desde_entorno(entorno=os.environ):
 def reglas_desde_entorno(entorno=os.environ):
     qa = CF.texto("TG_AMBIENTE", "produccion", entorno).lower() == "qa"
     ventana = float(entorno.get("TG_VENTANA_MIN") or GR.VENTANA_SEG / 60) * 60
+    ruta_db = os.path.join(CF.texto("DB_DIR", "/datos", entorno), CF.texto("DB_FILE", "kpis.db", entorno))
     return GR.Reglas(TU.zona(CF.texto("TZ", "America/Mexico_City", entorno)), qa=qa, personal=GR.leer_personal(entorno.get("TG_TURNOS_PERSONAL", "")),
-                     ventana_seg=ventana)
+                     ventana_seg=ventana, ruta_db=ruta_db)
 
 
 def salud(entorno=os.environ, maximo=180):

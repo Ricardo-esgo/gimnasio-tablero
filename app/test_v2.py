@@ -280,6 +280,64 @@ class Exportacion(unittest.TestCase):
         con.close()
 
 
+class RespaldoDeIda(unittest.TestCase):
+    """El Excel de respaldo diario trae TODO lo nuevo y el arranque con la base vacía lo vuelve a cargar completo."""
+
+    def test_el_respaldo_trae_nomina_y_recurrentes_y_se_vuelve_a_cargar(self):
+        import datetime
+        import importar
+        import openpyxl
+        con, ruta = base_nueva()
+        D.crear(con, "ingresos", CIERRE, "Ricardo", confirmar=True)
+        D.guardar_nomina(con, "Dan", {"turno": "V", "nombre_telegram": "Dan G", "nomina": 1470, "dia_pago": "sábado", "bono": 800}, "Ricardo")
+        manana = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        D.guardar_recurrente(con, None, {"tipo": "Renta", "concepto": "renta", "monto": 12000, "forma_pago": "electronico", "periodicidad": "mensual", "primera_fecha": manana}, "Ricardo")
+        D.guardar_recurrente(con, None, {"tipo": "Servicios", "concepto": "limpieza", "monto": 300, "forma_pago": "efectivo", "periodicidad": "semanal", "dia_semana": "lunes"}, "Ricardo")
+        con.execute("INSERT INTO ajustes(clave, valor) VALUES('pagos_ultima_corrida', '2026-11-30')")
+        destino = os.path.join(tempfile.mkdtemp(), "Data_Base.xlsx")
+        exportar.a_archivo(ruta, destino, incluir_usuarios=True)
+        wb = openpyxl.load_workbook(destino)
+        self.assertIn("gastos_recurrentes", wb.sheetnames)
+        cabecera = [c.value for c in wb["usuarios"][1]]
+        for col in ("turno", "nombre_telegram", "nomina", "dia_pago", "bono"):
+            self.assertIn(col, cabecera)
+        self.assertEqual(wb["gastos_recurrentes"].max_row, 3)
+
+        nueva = os.path.join(tempfile.mkdtemp(), "vacia.db")
+        inf = importar.importar(destino, nueva)
+        self.assertEqual(inf["tablas"]["gastos_recurrentes"], 2)
+        a, b = BD.conectar(ruta, solo_lectura=True), BD.conectar(nueva, solo_lectura=True)
+        for tabla in ("usuarios", "gastos_recurrentes", "ingresos", "egresos", "ajustes"):
+            orden = '"user"' if tabla == "usuarios" else "id" if tabla in ("gastos_recurrentes", "ingresos", "egresos") else "clave"
+            f = lambda c: [tuple(r) for r in c.execute(f"SELECT * FROM {tabla} ORDER BY {orden}")]
+            self.assertEqual(f(a), f(b), tabla)
+        u = b.execute('SELECT turno, nombre_telegram, nomina, dia_pago, bono FROM usuarios WHERE "user"=\'Dan\'').fetchone()
+        self.assertEqual(tuple(u), ("V", "Dan G", 1470.0, "sábado", 800.0))
+        a.close(); b.close(); con.close()
+
+    def test_un_respaldo_viejo_sin_las_tablas_nuevas_tambien_carga(self):
+        import importar
+        import openpyxl
+        con, ruta = base_nueva()
+        D.crear(con, "ingresos", CIERRE, "Ricardo", confirmar=True)
+        destino = os.path.join(tempfile.mkdtemp(), "viejo.xlsx")
+        exportar.a_archivo(ruta, destino, incluir_usuarios=True)
+        wb = openpyxl.load_workbook(destino)
+        del wb["gastos_recurrentes"]
+        for col in ("turno", "nombre_telegram", "nomina", "dia_pago", "bono"):          # un respaldo de antes de la nómina
+            hoja = wb["usuarios"]
+            i = [c.value for c in hoja[1]].index(col) + 1
+            hoja.delete_cols(i)
+        wb.save(destino)
+        nueva = os.path.join(tempfile.mkdtemp(), "v.db")
+        importar.importar(destino, nueva)
+        c = BD.conectar(nueva, solo_lectura=True)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM ingresos").fetchone()[0], 1)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM gastos_recurrentes").fetchone()[0], 0)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0], 2)
+        c.close(); con.close()
+
+
 class Servidor(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -331,7 +389,7 @@ class Servidor(unittest.TestCase):
     # --- sesión y roles
     def test_login_y_perfil(self):
         ck = self.entrar()
-        self.assertEqual(self.llamar("GET", "/api/sesion", cookie=ck)[1], {"usuario": "Ricardo", "perfil": "admin"})
+        self.assertEqual(self.llamar("GET", "/api/sesion", cookie=ck)[1], {"usuario": "Ricardo", "perfil": "admin", "ambiente": {"qa": False, "version": ""}})
         self.assertEqual(self.llamar("GET", "/api/sesion", cookie=self.entrar("dan", "clave-dan"))[1]["perfil"], "user")
         self.assertEqual(self.llamar("GET", "/api/datos")[0], 401)
         self.assertEqual(self.llamar("POST", "/api/login", {"usuario": "Ricardo", "clave": "mala"})[0], 401)
@@ -451,7 +509,7 @@ class Servidor(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(self.llamar("DELETE", "/api/admin/usuarios/Lupe", cookie=ck)[0], 404)   # no existe el borrado
         listado = self.llamar("GET", "/api/admin/usuarios", cookie=ck)[1]
-        self.assertTrue(all(set(u) == {"user", "perfil", "activo", "tiene_clave"} for u in listado["usuarios"]))
+        self.assertTrue(all(set(u) == {"user", "perfil", "activo", "tiene_clave", "turno", "nombre_telegram", "nomina", "dia_pago", "bono"} for u in listado["usuarios"]))
         self.assertEqual(self.llamar("PUT", "/api/admin/usuarios/Ricardo", {"datos": {"activo": 0}}, cookie=ck)[0], 409)
 
     def test_metas(self):
@@ -463,7 +521,66 @@ class Servidor(unittest.TestCase):
         self.assertEqual(self.llamar("PUT", "/api/admin/metas/Est%C3%A1ndar", {"datos": {"meta_ingresos": 30000}}, cookie=ck)[0], 200)
         self.assertIn({"id": "2026-12", "ingresos": 35000.0, "socios": None}, self.llamar("GET", "/api/datos", cookie=ck)[1]["metas"])
         self.assertEqual(self.llamar("PUT", "/api/admin/metas/2026-12", {"datos": {}}, cookie=self.entrar("Dan", "clave-dan"))[0], 403)
+        st, j, _ = self.llamar("PUT", "/api/admin/metas/2026-12", {"datos": {"meta_ingresos": 36000, "meta_socios": ""}}, cookie=ck)
+        self.assertEqual((st, j["meta"]["notas"]), (200, "diciembre"), "guardar sin notas no las borra")
+        self.assertEqual(self.llamar("DELETE", "/api/admin/metas/estandar", cookie=ck)[0], 409)
+        self.assertEqual(self.llamar("DELETE", "/api/admin/metas/2026-12", cookie=self.entrar("Dan", "clave-dan"))[0], 403)
+        self.assertEqual(self.llamar("DELETE", "/api/admin/metas/2026-12", cookie=ck)[0], 200)
         self.assertEqual(self.llamar("DELETE", "/api/admin/metas/2026-12", cookie=ck)[0], 404)
+        self.assertNotIn("2026-12", [m["id"] for m in self.llamar("GET", "/api/datos", cookie=ck)[1]["metas"]])
+
+    # --- nómina, gastos recurrentes, invitado, ambiente
+    def test_perfil_invitado_y_ambiente(self):
+        ck = self.entrar()
+        st, j, _ = self.llamar("POST", "/api/admin/usuarios", {"datos": {"user": "Rodolfo", "perfil": "invitado", "activo": 1, "clave": "rodo1234", "clave_confirmacion": "rodo1234"}}, cookie=ck)
+        self.assertIn(st, (200, 201), j)
+        self.assertEqual(j["usuario"]["perfil"], "invitado")
+        self.assertIn(self.llamar("POST", "/api/admin/ingresos", {"datos": CIERRE, "confirmar": True}, cookie=ck)[0], (200, 201))
+        inv = self.entrar("Rodolfo", "rodo1234")
+        self.assertEqual(self.llamar("GET", "/api/sesion", cookie=inv)[1]["perfil"], "invitado")
+        d = self.llamar("GET", "/api/datos", cookie=inv)[1]
+        for clave in ("egresos_mensual", "ingresos_diarios", "metas", "ventas_mes"):
+            self.assertIn(clave, d)
+        self.assertTrue(all(r["categoria"] == "Gastos" and r["monto"] == 0 for r in d["egresos_mensual"]), "de los gastos solo recibe el estado del mes")
+        self.assertEqual(self.llamar("GET", "/api/admin/usuarios", cookie=inv)[0], 403)
+        self.assertEqual(self.llamar("GET", "/api/admin/nomina", cookie=inv)[0], 403)
+        self.assertEqual(self.llamar("GET", "/api/admin/recurrentes", cookie=inv)[0], 403)
+        st, amb, _ = self.llamar("GET", "/api/ambiente")
+        self.assertEqual((st, amb), (200, {"qa": False, "version": ""}))
+
+    def test_nomina_por_http(self):
+        ck = self.entrar()
+        self.llamar("POST", "/api/admin/usuarios", {"datos": {"user": "Jeremy", "perfil": "user", "activo": 1, "clave": "jeremy12", "clave_confirmacion": "jeremy12"}}, cookie=ck)
+        st, j, _ = self.llamar("PUT", "/api/admin/nomina/Jeremy", {"datos": {"turno": "M", "nombre_telegram": "Jeremy Pérez", "nomina": 1470, "dia_pago": "sábado", "bono": 500}}, cookie=ck)
+        self.assertEqual(st, 200, j)
+        u = next(x for x in self.llamar("GET", "/api/admin/nomina", cookie=ck)[1]["usuarios"] if x["user"] == "Jeremy")
+        self.assertEqual((u["turno"], u["nombre_telegram"], u["nomina"], u["dia_pago"], u["bono"]), ("M", "Jeremy Pérez", 1470.0, "sábado", 500.0))
+        st, j, _ = self.llamar("PUT", "/api/admin/nomina/Jeremy", {"datos": {"nomina": 1470}}, cookie=ck)
+        self.assertEqual(st, 422)
+        self.assertIn("dia_pago", json.dumps(j))
+        st, j, _ = self.llamar("PUT", "/api/admin/nomina/Dan", {"datos": {"nombre_telegram": "jeremy pérez"}}, cookie=ck)
+        self.assertEqual(st, 422, "el nombre de Telegram no se repite (sin importar mayúsculas ni acentos)")
+        self.assertEqual(self.llamar("PUT", "/api/admin/nomina/Dan", {"datos": {}}, cookie=self.entrar("Dan", "clave-dan"))[0], 403)
+        self.assertEqual(self.llamar("PUT", "/api/admin/nomina/Nadie", {"datos": {}}, cookie=ck)[0], 404)
+        self.llamar("DELETE", "/api/admin/usuarios/Jeremy", cookie=ck)
+
+    def test_gastos_recurrentes_por_http(self):
+        import datetime
+        ck = self.entrar()
+        manana = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        cuerpo = {"tipo": "Renta", "concepto": "renta del local", "monto": 12000, "forma_pago": "electronico", "periodicidad": "mensual", "primera_fecha": manana}
+        st, j, _ = self.llamar("POST", "/api/admin/recurrentes", {"datos": cuerpo}, cookie=ck)
+        self.assertEqual(st, 201, j)
+        rid = j["recurrente"]["id"]
+        self.assertEqual(self.llamar("POST", "/api/admin/recurrentes", {"datos": dict(cuerpo, primera_fecha="2020-01-01")}, cookie=ck)[0], 422)
+        self.assertEqual(self.llamar("POST", "/api/admin/recurrentes", {"datos": dict(cuerpo, periodicidad="semanal")}, cookie=ck)[0], 422)
+        st, j, _ = self.llamar("PUT", f"/api/admin/recurrentes/{rid}", {"datos": {"tipo": "Renta", "concepto": "renta", "monto": 12500, "forma_pago": "efectivo", "activo": 0}}, cookie=ck)
+        self.assertEqual((st, j["recurrente"]["monto"], j["recurrente"]["activo"]), (200, 12500.0, 0))
+        lista = self.llamar("GET", "/api/admin/recurrentes", cookie=ck)[1]["recurrentes"]
+        self.assertEqual([x["id"] for x in lista], [rid])
+        self.assertEqual(self.llamar("POST", "/api/admin/recurrentes", {"datos": cuerpo}, cookie=self.entrar("Dan", "clave-dan"))[0], 403)
+        self.assertEqual(self.llamar("DELETE", f"/api/admin/recurrentes/{rid}", cookie=ck)[0], 200)
+        self.assertEqual(self.llamar("DELETE", f"/api/admin/recurrentes/{rid}", cookie=ck)[0], 404)
 
     def test_exportar_solo_admin_y_sin_hashes_por_omision(self):
         ck = self.entrar()

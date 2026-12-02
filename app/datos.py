@@ -25,7 +25,9 @@ GRANDE = 50_000
 TOLERANCIA_REPETIDO = 5.0     # pesos: mismo fecha, turno y monto (hasta esta diferencia) = el mismo cierre mandado otra vez
 MAX_MONTO = 10_000_000
 MIN_CLAVE = 8
-PERFILES = ("admin", "user")
+PERFILES = ("admin", "user", "invitado")
+DIAS_SEMANA = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+MAX_NOMINA = 1_000_000
 
 
 class ErrorValidacion(Exception):
@@ -352,13 +354,15 @@ def huella_clave(clave):
     return hashlib.sha256(clave.encode("utf-8")).hexdigest()
 
 
+_CAMPOS_USUARIO = '"user", "pass", perfil, activo, turno, nombre_telegram, nomina, dia_pago, bono'
+
+
 def listar_usuarios(con):
-    return [{"user": r["user"], "perfil": r["perfil"], "activo": int(r["activo"]), "tiene_clave": len(r["pass"]) == 64}
-            for r in con.execute('SELECT "user", "pass", perfil, activo FROM usuarios ORDER BY "user" COLLATE NOCASE')]
+    return [_publico(dict(r)) for r in con.execute(f'SELECT {_CAMPOS_USUARIO} FROM usuarios ORDER BY "user" COLLATE NOCASE')]
 
 
 def _usuario(con, nombre):
-    r = con.execute('SELECT "user", "pass", perfil, activo FROM usuarios WHERE "user"=?', (nombre,)).fetchone()
+    r = con.execute(f'SELECT {_CAMPOS_USUARIO} FROM usuarios WHERE "user"=?', (nombre,)).fetchone()
     return dict(r) if r else None
 
 
@@ -381,7 +385,10 @@ def _clave(datos, errores):
 
 
 def _publico(u):
-    return {"user": u["user"], "perfil": u["perfil"], "activo": int(u["activo"]), "tiene_clave": len(u["pass"]) == 64}
+    """El usuario tal como lo ven las pantallas (nunca la contraseña). Los textos vacíos salen como '' y los montos vacíos como null."""
+    return {"user": u["user"], "perfil": u["perfil"], "activo": int(u["activo"]), "tiene_clave": len(u["pass"]) == 64,
+            "turno": u.get("turno") or "", "nombre_telegram": u.get("nombre_telegram") or "", "nomina": u.get("nomina"),
+            "dia_pago": u.get("dia_pago") or "", "bono": u.get("bono")}
 
 
 def guardar_usuario(con, original, datos, sesion, reloj=None):
@@ -410,7 +417,7 @@ def guardar_usuario(con, original, datos, sesion, reloj=None):
             errores.append("user: usa letras, números, espacios, punto, guion o guion bajo")
         perfil = datos.get("perfil", actual["perfil"] if actual else None) or None
         if perfil is not None and perfil not in PERFILES:
-            errores.append("perfil: debe ser admin o user")
+            errores.append("perfil: debe ser admin, user o invitado")
         nueva = _clave(datos, errores)
         clave_guardada = nueva or (actual["pass"] if actual else "")
         if nombre and norm(nombre) != norm(original or ""):
@@ -457,7 +464,180 @@ def usuario_activo(con, nombre):
     return u if u and u["activo"] == 1 and u["perfil"] else None
 
 
-# ------------------------------------------------------------------ metas (las edita el admin; no se borran)
+# ------------------------------------------------------------------ nómina (datos de pago de los usuarios activos)
+
+def listar_nomina(con):
+    """Solo los usuarios activos: ellos son a quienes se les paga."""
+    return [u for u in listar_usuarios(con) if u["activo"] == 1]
+
+
+def _importe(v, campo, errores):
+    """Nómina o bono: vacío (o 0) = sin monto; si no, de 0.01 a 1,000,000 con 2 decimales."""
+    t = str(v).strip() if v is not None and not isinstance(v, bool) else ""
+    if t == "":
+        return None
+    try:
+        n = float(t.replace("$", "").replace(",", ""))
+    except ValueError:
+        errores.append(f"{campo}: '{t}' no es un número")
+        return None
+    if math.isnan(n) or math.isinf(n) or n < 0 or n > MAX_NOMINA:
+        errores.append(f"{campo}: debe estar entre 0 y 1,000,000")
+        return None
+    return None if n == 0 else round(n, 2)
+
+
+def guardar_nomina(con, nombre, datos, sesion, reloj=None):
+    """Turno (vacío, M o V), nombre en Telegram (único), nómina semanal, día de pago (obligatorio si hay nómina) y bono mensual."""
+    _transaccion(con)
+    try:
+        actual = _usuario(con, nombre)
+        if actual is None:
+            raise NoExiste("El usuario ya no existe.")
+        if actual["activo"] != 1:
+            raise Conflicto("El usuario está inactivo: la nómina solo se edita en usuarios activos.")
+        errores = []
+        tg = _texto(datos.get("nombre_telegram"), "nombre_telegram", errores, maximo=60)
+        if tg:
+            otro = next((u for u in con.execute('SELECT "user", nombre_telegram FROM usuarios WHERE nombre_telegram IS NOT NULL')
+                         if norm(u["nombre_telegram"]) == norm(tg) and norm(u["user"]) != norm(actual["user"])), None)
+            if otro:
+                errores.append(f"nombre_telegram: ya lo usa otro usuario ('{tg}')")
+        turno = str(datos.get("turno") or "").strip().upper()
+        if turno not in ("", "M", "V"):
+            errores.append("turno: debe estar vacío, M o V")
+        nomina = _importe(datos.get("nomina"), "nomina", errores)
+        bono = _importe(datos.get("bono"), "bono", errores)
+        dia = str(datos.get("dia_pago") or "").strip().lower()
+        if dia and dia not in DIAS_SEMANA:
+            errores.append("dia_pago: debe ser un día de la semana")
+        if nomina is not None and not dia:
+            errores.append("dia_pago: es obligatorio cuando hay nómina")
+        if errores:
+            raise ErrorValidacion(errores)
+        con.execute('UPDATE usuarios SET nombre_telegram=?, turno=?, nomina=?, dia_pago=?, bono=? WHERE "user"=?',
+                    (tg or None, turno or None, nomina, dia or None, bono, actual["user"]))
+        nuevo = _usuario(con, actual["user"])
+        _historial(con, sesion, "usuarios", actual["user"], "editó la nómina", _publico(actual), _publico(nuevo), reloj)
+        con.execute("COMMIT")
+        return _publico(nuevo)
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+# ------------------------------------------------------------------ gastos recurrentes
+
+_CAMPOS_REC = "id, tipo, concepto, monto, forma_pago, periodicidad, dia_semana, primera_fecha, activo"
+
+
+def _rec_publico(r):
+    return {"id": r["id"], "tipo": r["tipo"], "concepto": r["concepto"], "monto": round(float(r["monto"]), 2), "forma_pago": r["forma_pago"],
+            "periodicidad": r["periodicidad"], "dia_semana": r["dia_semana"] or "", "primera_fecha": r["primera_fecha"] or "", "activo": int(r["activo"])}
+
+
+def listar_recurrentes(con):
+    return [_rec_publico(r) for r in con.execute(f"SELECT {_CAMPOS_REC} FROM gastos_recurrentes ORDER BY id")]
+
+
+def _recurrente(con, id_):
+    r = con.execute(f"SELECT {_CAMPOS_REC} FROM gastos_recurrentes WHERE id=?", (id_,)).fetchone()
+    return _rec_publico(r) if r else None
+
+
+def guardar_recurrente(con, id_, datos, sesion, hoy=None, reloj=None):
+    """id_ None = crear. Al crear se elige periodicidad y fecha (a partir de mañana); después solo se editan tipo, concepto, monto, forma de
+    pago, si está activo y la próxima fecha (que vuelve a anclar el calendario). Se pueden repetir tipo y periodicidad."""
+    import recurrentes as R
+    hoy = hoy or datetime.date.today()
+    manana = hoy + datetime.timedelta(days=1)
+    _transaccion(con)
+    try:
+        actual = _recurrente(con, id_) if id_ is not None else None
+        if id_ is not None and actual is None:
+            raise NoExiste("El gasto recurrente ya no existe.")
+        errores = []
+        tipo0 = _texto(datos.get("tipo"), "tipo", errores, obligatorio=True, maximo=60)
+        tipo = categorias_egreso(con).get(norm(tipo0), tipo0)
+        concepto = _texto(datos.get("concepto"), "concepto", errores, obligatorio=True, maximo=120)
+        mt = str(datos.get("monto") if datos.get("monto") is not None else "").strip()
+        try:
+            monto = float(mt.replace("$", "").replace(",", ""))
+        except ValueError:
+            monto = None
+        if monto is None or math.isnan(monto) or monto <= 0 or monto > MAX_NOMINA:
+            errores.append("monto: debe ser mayor que 0 y hasta 1,000,000")
+            monto = 0.0
+        pago = norm(datos.get("forma_pago"))
+        if pago not in ("efectivo", "electronico"):
+            errores.append("forma_pago: debe ser efectivo o electrónico")
+        out = {"tipo": tipo, "concepto": concepto, "monto": round(monto, 2), "forma_pago": pago}
+        if actual is None:
+            per = norm(datos.get("periodicidad"))
+            if per not in R.PERIODOS:
+                errores.append("periodicidad: elige diario, semanal, quincenal, mensual, bimensual, trimestral o anual")
+            out.update(periodicidad=per, dia_semana=None, primera_fecha=None, activo=1)
+            if per == "semanal":
+                dia = next((x for x in R.DIAS if norm(x) == norm(datos.get("dia_semana"))), None)
+                if dia is None:
+                    errores.append("dia_semana: elige el día de la semana")
+                out["dia_semana"] = dia
+            elif per in R.CON_FECHA:
+                f = _fecha(datos.get("primera_fecha"), errores)
+                if f and datetime.date.fromisoformat(f) < manana:
+                    errores.append(f"primera_fecha: debe ser a partir de mañana ({manana.isoformat()})")
+                out["primera_fecha"] = f
+        else:
+            out.update(periodicidad=actual["periodicidad"], dia_semana=actual["dia_semana"] or None, primera_fecha=actual["primera_fecha"] or None,
+                       activo=actual["activo"])
+            if datos.get("activo") is not None:
+                out["activo"] = 1 if datos.get("activo") in (1, True, "1") else 0
+            actual_prox = R.proxima(actual, hoy) if actual["activo"] == 1 else None
+            nueva = str(datos.get("proxima_fecha") or "").strip()
+            if nueva and nueva != (actual_prox.isoformat() if actual_prox else ""):
+                n_err = len(errores)
+                f = _fecha(nueva, errores)
+                if f and datetime.date.fromisoformat(f) < manana:
+                    errores.append(f"proxima_fecha: debe ser a partir de mañana ({manana.isoformat()})")
+                if f and len(errores) == n_err:
+                    out["primera_fecha"] = f
+                    if actual["periodicidad"] == "semanal":
+                        out["dia_semana"] = R.DIAS[datetime.date.fromisoformat(f).weekday()]
+        if errores:
+            raise ErrorValidacion(errores)
+        if actual is None:
+            cur = con.execute("INSERT INTO gastos_recurrentes(tipo,concepto,monto,forma_pago,periodicidad,dia_semana,primera_fecha,activo,creado) "
+                              "VALUES(?,?,?,?,?,?,?,?,?)", (out["tipo"], out["concepto"], out["monto"], out["forma_pago"], out["periodicidad"],
+                                                            out["dia_semana"], out["primera_fecha"], out["activo"], BD.ahora_iso(reloj)))
+            nuevo = _recurrente(con, cur.lastrowid)
+            _historial(con, sesion, "gastos_recurrentes", nuevo["id"], "creó", None, nuevo, reloj)
+        else:
+            con.execute("UPDATE gastos_recurrentes SET tipo=?, concepto=?, monto=?, forma_pago=?, dia_semana=?, primera_fecha=?, activo=? WHERE id=?",
+                        (out["tipo"], out["concepto"], out["monto"], out["forma_pago"], out["dia_semana"], out["primera_fecha"], out["activo"], id_))
+            nuevo = _recurrente(con, id_)
+            _historial(con, sesion, "gastos_recurrentes", id_, "editó", actual, nuevo, reloj)
+        con.execute("COMMIT")
+        return nuevo
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+def borrar_recurrente(con, id_, sesion, reloj=None):
+    _transaccion(con)
+    try:
+        actual = _recurrente(con, id_)
+        if actual is None:
+            raise NoExiste("El gasto recurrente ya no existe.")
+        con.execute("DELETE FROM gastos_recurrentes WHERE id=?", (id_,))
+        _historial(con, sesion, "gastos_recurrentes", id_, "eliminó", actual, None, reloj)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+# ------------------------------------------------------------------ metas (las edita el admin; la estándar no se borra)
 
 def listar_metas(con):
     return [dict(r) for r in con.execute(
@@ -484,8 +664,12 @@ def guardar_meta(con, periodo, datos, usuario, reloj=None):
         if mo < 0:
             errores.append(f"{campo}: no puede ser negativa")
         valores[campo] = mo
+    previa = con.execute("SELECT * FROM metas WHERE periodo=?", (p,)).fetchone()
     for campo in ("notas", "lectura"):
-        valores[campo] = _texto(datos.get(campo), campo, errores, maximo=300) or None
+        if campo not in datos and previa is not None:                       # quien no los manda (la pantalla de Metas) no los borra
+            valores[campo] = previa[campo]
+        else:
+            valores[campo] = _texto(datos.get(campo), campo, errores, maximo=300) or None
     if errores:
         raise ErrorValidacion(errores)
     _transaccion(con)
@@ -499,6 +683,24 @@ def guardar_meta(con, periodo, datos, usuario, reloj=None):
         _historial(con, usuario, "metas", p, "editó" if antes else "creó", dict(antes) if antes else None, nuevo, reloj)
         con.execute("COMMIT")
         return nuevo
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+def borrar_meta(con, periodo, usuario, reloj=None):
+    """Elimina la meta propia de un mes (ese mes vuelve a usar la estándar). La meta estándar no se elimina."""
+    p = str(periodo or "").strip()
+    if norm(p) in ("estandar", "standard"):
+        raise Conflicto("La meta estándar no se elimina; solo se modifica.")
+    _transaccion(con)
+    try:
+        antes = con.execute("SELECT * FROM metas WHERE periodo=?", (p,)).fetchone()
+        if antes is None:
+            raise NoExiste("La meta de ese mes ya no existe.")
+        con.execute("DELETE FROM metas WHERE periodo=?", (p,))
+        _historial(con, usuario, "metas", p, "eliminó", dict(antes), None, reloj)
+        con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise

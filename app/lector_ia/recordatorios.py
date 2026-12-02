@@ -116,7 +116,7 @@ class Recordatorios:
                     self.al.guardar_estado(self._clave(fecha, turno, v), "recibido")
                 continue
             usadas = (self.al.estado_valor("ia_frases") or "").split(",")
-            frase, texto = redactar(turno, n, local, self.personal, self.rng, usadas)
+            frase, texto = redactar(turno, n, local, self.personal() if callable(self.personal) else self.personal, self.rng, usadas)
             self.al.encolar_salida(self.alias, texto)
             for v in vencidos:
                 self.al.guardar_estado(self._clave(fecha, turno, v), "enviado")

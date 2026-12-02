@@ -4,10 +4,10 @@ El receptor de Telegram ya descarga la nota (.ogg). Aquí se transcribe y el tex
 cierres, aclaraciones y gastos lo tratan como cualquier texto. Mientras una nota no se transcribe, lo que depende de ella espera (no se marca como procesada).
 
   - Si no se entiende (vacía, ruido, poca seguridad) se le pide al autor que la escriba o la repita; esa nota no se usa.
-  - Una nota que EMPIEZA con «gasto» o «arroba gasto» se toma como «@gasto» (el formulario de gastos por voz).
+  - Una nota que EMPIEZA con «gasto», «arroba gasto» o «registrar gasto» se toma como «@gasto» (el formulario de gastos por voz).
   - Si Whisper no está instalado o IA_VOZ=no, las notas se ignoran como antes y nada se queda esperando.
 
-El modelo (IA_VOZ_MODELO, por omisión «small») se descarga la primera vez a DB_DIR/lector_ia/whisper y se conserva ahí.
+El modelo (IA_VOZ_MODELO, por omisión «base») se descarga la primera vez a DB_DIR/lector_ia/whisper y se conserva ahí.
 """
 import math
 import os
@@ -21,7 +21,7 @@ ADJUNTOS_DE_VOZ = ("voice", "audio")
 CONFIANZA_MIN = 0.4                        # exp(promedio del logprob de Whisper): 0.4 ≈ lo mínimo que todavía suena a lo que se dijo
 INTENTOS = 3                               # si Whisper falla tres veces con una nota, se le pide al autor que escriba
 DIAS_ATRAS = 3
-HABLADO = re.compile(r"^\W*(?:arroba\s+|@)?gasto\b[\s,.:;\-]*", re.I)
+HABLADO = re.compile(r"^\W*(?:(?:arroba|@)[\s,.]*)?(?:registrar\s+(?:un\s+|el\s+)?)?gasto\b[\s,.:;\-]*", re.I)
 SE_ENTENDIO_MAL = "no pude entender tu nota de voz. ¿Me la mandas otra vez o la escribes, por favor?"
 
 
@@ -34,17 +34,22 @@ def con_disparador(texto):
 class Whisper:
     """faster-whisper en CPU (int8). Se carga la primera vez que se usa (o antes, con `precalentar`)."""
 
-    def __init__(self, modelo="small", carpeta=None, idioma="es"):
+    def __init__(self, modelo="base", carpeta=None, idioma="es"):
         self.modelo, self.carpeta, self.idioma = modelo, carpeta, idioma or None
         self._m, self._candado, self.error = None, threading.Lock(), None
 
     @staticmethod
     def instalado():
+        return Whisper.problema() is None
+
+    @staticmethod
+    def problema():
+        """None si faster-whisper se puede usar; si no, el motivo real («ModuleNotFoundError: …» si no está, otro error si está pero no carga)."""
         try:
             import faster_whisper  # noqa: F401
-            return True
-        except ImportError:
-            return False
+            return None
+        except Exception as e:                                    # ImportError, pero también fallos de librerías del sistema al cargar
+            return f"{type(e).__name__}: {e}"
 
     def _cargar(self):
         with self._candado:
@@ -101,8 +106,9 @@ class Voz:
                 and not (m["foto_error"] or "").startswith(("grande", "purgada")))
 
     def ciclo(self, ahora, limite=2):
+        """Transcribe las notas de voz pendientes (de la más vieja a la más nueva). Regresa cuántas atendió."""
         if not self.activa:
-            return
+            return 0
         desde = AL.iso(ahora - __import__("datetime").timedelta(days=DIAS_ATRAS))
         notas = self.al.con.execute("SELECT * FROM mensajes WHERE adjunto IN ('voice','audio') AND foto IS NOT NULL AND transcripcion IS NULL AND enviado_utc>=? "
                                     "ORDER BY enviado_utc, message_id LIMIT ?", (desde, limite)).fetchall()
@@ -126,6 +132,7 @@ class Voz:
                 nombre = (m["usuario"] or "").split()
                 self.v.decir(m["chat_id"], SE_ENTENDIO_MAL, {"id": m["usuario_id"], "nombre": nombre[0] if nombre else "", "username": m["username"]}, m["message_id"])
                 self.v_log(f"Nota de voz #{m['message_id']} de {m['usuario'] or '?'}: no se entendió (seguridad {confianza:.2f}); se le pidió al autor que la escriba.")
+        return len(notas)
 
     def v_log(self, msg):
         from .vivo import log

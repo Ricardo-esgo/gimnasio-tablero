@@ -822,11 +822,46 @@ class Envio(Base):
     def test_respeta_el_espacio_entre_mensajes_y_el_429(self):
         self.rec.enviar(CIERRES, "uno")
         self.rec.enviar(CIERRES, "dos")
-        self.assertAlmostEqual(self.dormido[0], 3.1, places=1)
+        self.assertAlmostEqual(self.dormido[0], 1.05, places=1)
         self.sim.error_429 = 1
         self.rec.enviar(OPERACIONES, "error del sistema")
         self.assertIn(3.0, self.dormido, "espera lo que pide Telegram (2 s + 1)")
         self.assertEqual(len(self.sim.enviados), 3)
+
+
+class SalidaInmediata(Base):
+    def test_el_hilo_de_salida_manda_la_pregunta_sin_esperar_la_consulta_larga(self):
+        import time as _t
+        self.rec.dormir = lambda s: None
+        alias = self.rec.chats[OPERACIONES]["alias"]
+        parar = []
+        self.rec.iniciar_emisor(lambda: bool(parar), pausa=0.02)
+        self.addCleanup(lambda: parar.append(1))
+        self.rec.al.encolar_salida(alias, "¿qué fue el gasto?")
+        limite = _t.time() + 3
+        while _t.time() < limite and not self.sim.enviados:
+            _t.sleep(0.02)
+        self.assertEqual(len(self.sim.enviados), 1, "salió sin que el ciclo principal tuviera que volver de Telegram")
+        fila = self.rec.al.con.execute("SELECT enviado_utc, message_id_enviado FROM salida").fetchone()
+        self.assertTrue(fila["enviado_utc"] and fila["message_id_enviado"])
+
+    def test_con_el_hilo_de_salida_el_ciclo_ya_no_vacia_la_cola(self):
+        self.rec._emisor = object()
+        self.rec.al.encolar_salida(self.rec.chats[OPERACIONES]["alias"], "uno")
+        self.rec.ciclo(espera_larga=0)
+        self.assertEqual(self.sim.enviados, [])
+
+    def test_el_primer_mensaje_tras_un_silencio_sale_al_instante_y_una_rafaga_se_espacia_poco(self):
+        self.rec.enviar(OPERACIONES, "uno")
+        self.assertEqual(self.dormido, [], "sin espera la primera vez")
+        self.rec.enviar(OPERACIONES, "dos")
+        self.assertAlmostEqual(self.dormido[0], 1.05, places=2)
+        self.assertLess(sum(self.dormido), 2)
+
+    def test_no_pasa_de_unos_18_mensajes_por_minuto(self):
+        for i in range(19):
+            self.rec.enviar(OPERACIONES, f"m{i}")
+        self.assertGreaterEqual(sum(self.dormido), 40, "el mensaje 19 espera a que pase el minuto")
 
 
 class Servicio(Base):

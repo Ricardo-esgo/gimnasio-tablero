@@ -6,17 +6,21 @@ Tablas de datos (lo que alimenta los KPIs):
              y estado (semáforo de la situación del registro: verde = coherente, amarillo = inconsistencia leve, rojo = grave).
   egresos    un registro por gasto: fecha, personal, tipo, concepto, efectivo, electronico, total (calculado), revisado, estado.
   metas      periodo ('estandar' o AAAA-MM), meta_ingresos, meta_socios, notas, lectura.
-  usuarios   user, pass (SHA-256), perfil (admin|user), activo.
+  usuarios   user, pass (SHA-256), perfil (admin|user|invitado), activo y los datos de nómina (todos opcionales): turno (M|V),
+             nombre_telegram (único), nomina (monto semanal), dia_pago (día de la semana) y bono (monto mensual).
+  gastos_recurrentes  pagos periódicos que no son nómina: tipo, concepto, monto, forma_pago, periodicidad, dia_semana, primera_fecha, activo.
 Tablas de apoyo:
   bitacora   de dónde vino cada registro cargado por la API (estado verde/amarillo/rojo, observaciones, mensajes de origen).
   historial  copia de lo que había antes de cada cambio hecho desde la pantalla de Revisión y Usuarios.
+  pagos_automaticos  lo que ya generó (o está reintentando) el proceso diario de pagos: una fila por pago, con su llave única.
+  ajustes    pares clave/valor internos (p. ej. el día de la última corrida del proceso de pagos).
 """
 import datetime
 import glob
 import os
 import sqlite3
 
-VERSION_ESQUEMA = 2   # 2: columna estado (semáforo) en ingresos y egresos
+VERSION_ESQUEMA = 3   # 2: columna estado (semáforo) en ingresos y egresos · 3: usuarios con nómina y perfil invitado, gastos_recurrentes, pagos_automaticos, ajustes
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS ingresos (
@@ -58,11 +62,52 @@ CREATE TABLE IF NOT EXISTS metas (
 );
 
 CREATE TABLE IF NOT EXISTS usuarios (
-    "user"  TEXT PRIMARY KEY COLLATE NOCASE,
-    "pass"  TEXT NOT NULL DEFAULT '',
-    perfil  TEXT CHECK (perfil IS NULL OR perfil IN ('admin', 'user')),
-    activo  BIT NOT NULL DEFAULT 0 CHECK (activo IN (0, 1)),
-    CHECK (activo = 0 OR (length("user") > 0 AND perfil IS NOT NULL AND length("pass") = 64))
+    "user"          TEXT PRIMARY KEY COLLATE NOCASE,
+    "pass"          TEXT NOT NULL DEFAULT '',
+    perfil          TEXT CHECK (perfil IS NULL OR perfil IN ('admin', 'user', 'invitado')),
+    activo          BIT NOT NULL DEFAULT 0 CHECK (activo IN (0, 1)),
+    turno           TEXT CHECK (turno IS NULL OR turno IN ('M', 'V')),
+    nombre_telegram TEXT COLLATE NOCASE CHECK (nombre_telegram IS NULL OR length(nombre_telegram) BETWEEN 1 AND 60),
+    nomina          REAL CHECK (nomina IS NULL OR (nomina > 0 AND nomina <= 1000000)),
+    dia_pago        TEXT CHECK (dia_pago IS NULL OR dia_pago IN ('lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo')),
+    bono            REAL CHECK (bono IS NULL OR (bono > 0 AND bono <= 1000000)),
+    CHECK (activo = 0 OR (length("user") > 0 AND perfil IS NOT NULL AND length("pass") = 64)),
+    CHECK (nomina IS NULL OR dia_pago IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_usuarios_telegram ON usuarios(nombre_telegram) WHERE nombre_telegram IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS gastos_recurrentes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    tipo          TEXT NOT NULL CHECK (length(tipo) > 0),
+    concepto      TEXT NOT NULL CHECK (length(concepto) > 0),
+    monto         NUMERIC NOT NULL CHECK (monto > 0 AND monto <= 1000000),
+    forma_pago    TEXT NOT NULL CHECK (forma_pago IN ('efectivo', 'electronico')),
+    periodicidad  TEXT NOT NULL CHECK (periodicidad IN ('diario', 'semanal', 'quincenal', 'mensual', 'bimensual', 'trimestral', 'anual')),
+    dia_semana    TEXT CHECK (dia_semana IS NULL OR dia_semana IN ('lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo')),
+    primera_fecha DATE CHECK (primera_fecha IS NULL OR primera_fecha GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    activo        BIT NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+    creado        TEXT NOT NULL DEFAULT '',
+    CHECK (periodicidad <> 'semanal' OR dia_semana IS NOT NULL),
+    CHECK (periodicidad IN ('diario', 'semanal') OR primera_fecha IS NOT NULL)
+);
+
+CREATE TABLE IF NOT EXISTS pagos_automaticos (
+    clave        TEXT PRIMARY KEY,
+    origen       TEXT NOT NULL,
+    descripcion  TEXT NOT NULL DEFAULT '',
+    fecha_pago   DATE NOT NULL,
+    estado       TEXT NOT NULL CHECK (estado IN ('generado', 'pendiente', 'abandonado', 'omitido')),
+    intentos     INTEGER NOT NULL DEFAULT 0,
+    ultimo_dia   TEXT,
+    ultimo_error TEXT,
+    avisado      BIT NOT NULL DEFAULT 0,
+    egreso_id    INTEGER,
+    actualizado  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ajustes (
+    clave TEXT PRIMARY KEY,
+    valor TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bitacora (
@@ -112,12 +157,37 @@ def conectar(ruta, solo_lectura=False, espera_s=15):
     return con
 
 
+def _tabla_existe(con, nombre):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (nombre,)).fetchone() is not None
+
+
+def _columnas(con, tabla):
+    return {r[1] for r in con.execute(f'PRAGMA table_info("{tabla}")')}
+
+
+def _pasar_usuarios(con):
+    """v3: la tabla usuarios cambia (perfil invitado y datos de nómina). SQLite no permite cambiar un CHECK, así que se rehace:
+    la vieja se renombra, el esquema crea la nueva y se copian las filas. Si se interrumpe a la mitad, la siguiente corrida termina la copia."""
+    if _tabla_existe(con, "usuarios") and "nombre_telegram" not in _columnas(con, "usuarios") and not _tabla_existe(con, "usuarios_v2"):
+        con.execute("ALTER TABLE usuarios RENAME TO usuarios_v2")
+    con.executescript(ESQUEMA)
+    if _tabla_existe(con, "usuarios_v2"):
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute('INSERT OR IGNORE INTO usuarios("user","pass",perfil,activo) SELECT "user","pass",perfil,activo FROM usuarios_v2')
+            con.execute("DROP TABLE usuarios_v2")
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+
+
 def iniciar(ruta):
     """Crea la carpeta y las tablas que falten, y deja anotada la versión del esquema."""
     os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
     con = conectar(ruta)
     try:
-        con.executescript(ESQUEMA)
+        _pasar_usuarios(con)
         version = con.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
             con.execute(f"PRAGMA user_version = {VERSION_ESQUEMA}")

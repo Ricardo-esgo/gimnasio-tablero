@@ -9,6 +9,9 @@ RUN pip install --no-cache-dir openpyxl==3.1.5
 COPY . /app
 
 # Qué corre lo decide SERVICIO (tablero | telegram | ia; ver arranque.py). Un `command:` o un `healthcheck:` del compose siguen mandando sobre estos.
+# Versión de la imagen (sha corto del commit; la pone el workflow). En QA la pantalla la muestra como «Versión : <sha>».
+ARG VERSION=
+ENV VERSION_IMAGEN=${VERSION}
 ENV SERVICIO=tablero \
     TZ=America/Mexico_City
 

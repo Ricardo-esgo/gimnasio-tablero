@@ -96,6 +96,8 @@ class Almacen:
                 self.con.execute(f"ALTER TABLE salida ADD COLUMN {col} {tipo}")
         if "transcripcion" not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
             self.con.execute("ALTER TABLE mensajes ADD COLUMN transcripcion TEXT")      # lo que dijo una nota de voz (la escribe la lectura)
+        if "clase" not in [r["name"] for r in self.con.execute("PRAGMA table_info(mensajes)")]:
+            self.con.execute("ALTER TABLE mensajes ADD COLUMN clase TEXT")              # de qué trata una imagen: cierre | gasto | otra (la escribe la lectura al llegar)
 
     # ---- estado (último update_id procesado)
     def ultimo_update(self):
@@ -131,7 +133,7 @@ class Almacen:
         """Registra la versión anterior y deja el mensaje con su contenido nuevo, otra vez pendiente de procesar."""
         self.con.execute("INSERT INTO ediciones (chat_id, message_id, editado_utc, texto_anterior, foto_anterior) VALUES (?,?,?,?,?)",
                          (previo["chat_id"], previo["message_id"], d["editado_utc"], previo["texto"], previo["foto"]))
-        self.con.execute("UPDATE mensajes SET texto=?, adjunto=?, file_id=?, foto=?, foto_error=?, editado=1, editado_utc=?, "
+        self.con.execute("UPDATE mensajes SET texto=?, adjunto=?, file_id=?, foto=?, foto_error=?, clase=NULL, editado=1, editado_utc=?, "
                          "update_id=?, procesado=0 WHERE chat_id=? AND message_id=?",
                          (d["texto"], d["adjunto"], d["file_id"], d["foto"], d["foto_error"], d["editado_utc"], d["update_id"],
                           previo["chat_id"], previo["message_id"]))
@@ -144,6 +146,9 @@ class Almacen:
         """Lo que dijo una nota de voz. Con `texto` ese pasa a ser el texto del mensaje (para que todo lo demás lo lea como si lo hubieran escrito);
         una transcripción vacía quiere decir «no se entendió»."""
         self.con.execute("UPDATE mensajes SET transcripcion=?, texto=COALESCE(?, texto) WHERE chat_id=? AND message_id=?", (transcripcion, texto, chat_id, message_id))
+
+    def guardar_clase(self, chat_id, message_id, clase):
+        self.con.execute("UPDATE mensajes SET clase=? WHERE chat_id=? AND message_id=?", (clase, chat_id, message_id))
 
     def poner_foto(self, chat_id, message_id, ruta, error=None):
         self.con.execute("UPDATE mensajes SET foto=?, foto_error=? WHERE chat_id=? AND message_id=?", (ruta, error, chat_id, message_id))

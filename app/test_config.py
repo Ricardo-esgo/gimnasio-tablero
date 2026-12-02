@@ -38,6 +38,22 @@ class Config(unittest.TestCase):
         self.assertFalse(CF.si("COOKIE_SECURE", True, {"COOKIE_SECURE": "false"}))
 
 
+class InterruptoresAutomaticos(unittest.TestCase):
+    """PAGOS_AUTOMATICOS y RECORDATORIOS_AUTOMATICOS: encendidos por omisión; solo un «false» (o equivalente) los apaga."""
+
+    def test_por_omision_estan_encendidos(self):
+        for nombre in ("PAGOS_AUTOMATICOS", "RECORDATORIOS_AUTOMATICOS"):
+            self.assertTrue(CF.si(nombre, True, {}), nombre)
+            self.assertTrue(CF.si(nombre, True, {nombre: ""}), nombre)
+            self.assertTrue(CF.si(nombre, True, {nombre: "true"}), nombre)
+            self.assertFalse(CF.si(nombre, True, {nombre: "false"}), nombre)
+
+    def test_el_servidor_los_lee_encendidos_por_omision(self):
+        import re
+        fuente = open(os.path.join(os.path.dirname(__file__), "servidor.py"), encoding="utf8").read()
+        self.assertRegex(fuente, r'PAGOS_AUTOMATICOS\s*=\s*CF\.si\("PAGOS_AUTOMATICOS",\s*True\)')
+
+
 class Secretos(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
